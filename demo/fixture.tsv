@@ -1,0 +1,13 @@
+region:text	bucket:int	amount:int	note:text
+west	2	9223372036854775807	first
+west	2	\N	missing
+north	-4	\N	cold
+\N	1	-2	nullable
+west	2	9223372036854775807	second
+	3	0	empty key
+east\0delta	2	1	binary key
+west	7	-5	other bucket
+\N	1	5	return
+north	-4	\N	all null
+east\0delta	2	-3	return
+west	2	-1	net
