@@ -10,7 +10,7 @@ add_library(foldquarry
     spill/bytes.cpp spill/file.cpp spill/framing.cpp spill/run.cpp spill/partition.cpp spill/merge.cpp
     result/output.cpp result/catalogue.cpp result/export.cpp result/reconcile.cpp
     schedule/engine.cpp schedule/ingest.cpp schedule/merge_budget.cpp schedule/reduce.cpp
-    schedule/audit.cpp schedule/command.cpp)
+    schedule/audit.cpp schedule/command.cpp schedule/convert.cpp)
 target_include_directories(foldquarry PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(foldquarry PUBLIC cxx_std_20)
 target_compile_options(foldquarry PRIVATE -Wall -Wextra -Wconversion -Wsign-conversion -Wshadow)
@@ -25,7 +25,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(fq-tests tests/tests.cpp)
     target_link_libraries(fq-tests PRIVATE foldquarry)
-    foreach(suite column keys aggregate spill lifecycle oracle)
+    foreach(suite column keys aggregate spill lifecycle oracle tier convert)
         add_test(NAME ${suite} COMMAND fq-tests ${suite})
     endforeach()
     add_test(NAME cli COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli.sh" $<TARGET_FILE:fq>)

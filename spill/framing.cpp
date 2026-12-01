@@ -6,7 +6,7 @@
 
 namespace fq {
 namespace {
-constexpr std::uint32_t version = 1;
+constexpr std::uint32_t kFrameVersionV1 = 1;
 constexpr std::size_t magic_width = 8;
 
 std::string read_checked(FileReader& file, std::uint32_t count)
@@ -33,11 +33,12 @@ std::string frame_prefix(std::size_t length)
 }
 }
 
-FrameWriter::FrameWriter(fs::path path, std::string_view magic, std::string_view header)
+FrameWriter::FrameWriter(fs::path path, std::string_view magic, std::string_view header,
+                         std::uint32_t version)
     : file_(std::move(path))
 {
     if (magic.size() != magic_width) {
-        throw std::logic_error("v1 magic requires eight bytes");
+        throw std::logic_error("frame magic requires eight bytes");
     }
     Encoder fields;
     fields.raw(magic);
@@ -93,14 +94,53 @@ FrameReader::FrameReader(const fs::path& path, std::string_view magic) : file_(p
     if (magic.size() != magic_width || file_.exact(magic_width) != magic) {
         throw std::runtime_error("unexpected v1 magic: " + path.string());
     }
+    magic_ = std::string(magic);
     const auto fields = file_.exact(8);
     Decoder decoder(fields);
-    if (decoder.u32() != version) {
+    version_ = decoder.u32();
+    if (version_ != kFrameVersionV1) {
         throw std::runtime_error("unsupported format version: " + path.string());
     }
     header_ = read_checked(file_, decoder.u32());
     digest_.add(header_);
     begin_ = file_.position();
+}
+
+FrameReader::FrameReader(const fs::path& path, std::span<const std::string_view> magics)
+    : file_(path)
+{
+    if (magics.empty()) {
+        throw std::logic_error("FrameReader requires at least one accepted magic");
+    }
+    const auto observed = file_.exact(magic_width);
+    bool matched = false;
+    for (const auto candidate : magics) {
+        if (candidate.size() == magic_width && observed == candidate) {
+            magic_ = std::string(candidate);
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) {
+        throw std::runtime_error("unexpected frame magic: " + path.string());
+    }
+    const auto fields = file_.exact(8);
+    Decoder decoder(fields);
+    version_ = decoder.u32();
+    const auto header_length = decoder.u32();
+    header_ = read_checked(file_, header_length);
+    digest_.add(header_);
+    begin_ = file_.position();
+}
+
+std::string_view FrameReader::magic() const noexcept
+{
+    return magic_;
+}
+
+std::uint32_t FrameReader::version() const noexcept
+{
+    return version_;
 }
 
 const std::string& FrameReader::header() const noexcept

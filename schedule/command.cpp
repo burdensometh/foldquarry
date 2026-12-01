@@ -114,10 +114,10 @@ std::vector<std::string> split_groups(std::string_view spec)
     }
 }
 
-void print_frame(const FrameSummary& stats, std::ostream& out)
+void print_frame(const FrameSummary& stats, std::ostream& out, std::string_view format = "v1")
 {
-    out << "format=v1 records=" << stats.records << " digest=" << hex_digest(stats.digest)
-        << " bytes=" << stats.bytes;
+    out << "format=" << format << " records=" << stats.records << " digest="
+        << hex_digest(stats.digest) << " bytes=" << stats.bytes;
 }
 
 FaultHook parse_fault(const Options& options, std::ostream& errors)
@@ -226,8 +226,11 @@ void export_command(Arguments args, std::ostream& output, std::ostream& errors)
 void read_run(Arguments args, std::ostream& output, std::ostream& errors)
 {
     const Options opts(args, {"--input"}, {});
-    const auto info = export_run(fs::path(opts.require("--input")), output);
-    print_frame(info.frames, errors);
+    const auto path = fs::path(opts.require("--input"));
+    const auto info = export_run(path, output);
+    const auto encoding = sniff_run_encoding(path);
+    print_frame(info.frames, errors, encoding == RunEncoding::v2 ? "v2-tier" : "v1");
+    errors << " encoding=" << (encoding == RunEncoding::v2 ? "tiered" : "full128");
     errors << " partition=";
     if (info.domain.partition == no_partition) {
         errors << "global";
@@ -238,13 +241,31 @@ void read_run(Arguments args, std::ostream& output, std::ostream& errors)
         << " largest_record=" << info.largest_record << '\n';
 }
 
+void convert_command(Arguments args, std::ostream& output, std::ostream& errors)
+{
+    const Options opts(args, {"--work", "--fault"}, {});
+    const auto workspace = fs::path(opts.require("--work"));
+    const auto report = convert_workspace(workspace, parse_fault(opts, errors));
+    output << "convert_seen=" << report.runs_seen
+        << " converted=" << report.runs_converted
+        << " already_v2=" << report.runs_already_v2
+        << " bytes_before=" << report.bytes_before
+        << " bytes_after=" << report.bytes_after
+        << " committed=" << (report.committed ? 1 : 0)
+        << " revision=" << report.revision << '\n';
+}
+
 void inspect(Arguments args, std::ostream& output)
 {
     const Options opts(args, {"--work"}, {});
-    const auto catalogue = read_catalogue(fs::path(opts.require("--work")));
+    const auto workspace = fs::path(opts.require("--work"));
+    const auto catalogue = read_catalogue(workspace);
     print_status(catalogue, output);
     for (const auto& run : catalogue.runs) {
-        output << "registered_run=" << run.file << " partition=" << run.info.domain.partition
+        const auto encoding = sniff_run_encoding(workspace / run.file);
+        output << "registered_run=" << run.file << " format="
+            << (encoding == RunEncoding::v2 ? "v2-tier" : "v1")
+            << " partition=" << run.info.domain.partition
             << " groups=" << run.info.frames.records << " rows=" << run.info.rows
             << " digest=" << hex_digest(run.info.frames.digest) << '\n';
     }
@@ -271,13 +292,17 @@ void print_help(std::ostream& out)
         "  fq run --input FILE --work DIR --group FIELD[,FIELD]|- --agg ALIAS=OP[:FIELD] ...\n"
         "         [--budget BYTES] [--partitions N] [--fan-in N] [--vector-rows N]\n"
         "  fq resume --work DIR\n"
+        "  fq convert --work DIR [--fault EVENT:N:error|exit]\n"
         "  fq inspect --work DIR\n"
         "  fq verify --work DIR\n"
         "  fq reconcile --work DIR [--max-rows N] [--max-projection-bytes N]\n"
         "  fq read-run --input FILE\n"
         "  fq export (--work DIR|--input FILE) [--from-cell TOKEN ...] [--limit N]\n\n"
         "Operations: count (all rows), count:FIELD, sum:FIELD, avg:FIELD.\n"
-        "run/resume accept --fault EVENT:N:error|exit for local deterministic checks.\n";
+        "run/resume/convert accept --fault EVENT:N:error|exit for local deterministic checks.\n"
+        "Convert migrates registered FQSPILL1 runs to compact tiered FQSPILL2 runs;\n"
+        "an aborted conversion keeps the original registration and is safely retryable.\n"
+        "Conversion fault events: after-convert-record, after-convert-write, after-convert-commit.\n";
 }
 
 void reconcile_command(Arguments args, std::ostream& output)
@@ -311,6 +336,9 @@ int command(Arguments argv, std::ostream& output, std::ostream& errors)
             run(args, output, errors);
         } else if (action == "resume") {
             resume_command(args, output, errors);
+        } else if (action == "convert" || action == "migrate" || action == "upgrade" ||
+                   action == "reencode") {
+            convert_command(args, output, errors);
         } else if (action == "export") {
             export_command(args, output, errors);
         } else if (action == "read-run") {

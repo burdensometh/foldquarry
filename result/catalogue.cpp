@@ -165,14 +165,56 @@ RunRef run_from(std::string_view bytes)
     return {std::move(name), {domain, summary, rows, largest}};
 }
 
+// Parse a registered source-run name. Conversion keeps the underlying source
+// identity and adds a "conv-" prefix to the migrated FQSPILL2 artifact:
+//   src-<flush>-p<partition>.fqspill
+//   conv-src-<flush>-p<partition>.fqspill
+std::optional<std::pair<std::uint64_t, std::uint32_t>> parse_source_run_name(std::string_view name)
+{
+    constexpr std::string_view conversion_prefix = "conv-";
+    constexpr std::string_view source_prefix = "src-";
+    constexpr std::string_view partition_infix = "-p";
+    constexpr std::string_view suffix = ".fqspill";
+    auto body = name;
+    if (body.starts_with(conversion_prefix)) {
+        body.remove_prefix(conversion_prefix.size());
+    }
+    if (!body.starts_with(source_prefix) || !body.ends_with(suffix)) {
+        return std::nullopt;
+    }
+    body.remove_prefix(source_prefix.size());
+    const auto infix = body.find(partition_infix);
+    if (infix == std::string_view::npos || infix == 0) {
+        return std::nullopt;
+    }
+    const auto flush_text = body.substr(0, infix);
+    auto partition_text = body.substr(infix + partition_infix.size());
+    if (!partition_text.ends_with(suffix)) {
+        return std::nullopt;
+    }
+    partition_text.remove_suffix(suffix.size());
+    if (flush_text.empty() || partition_text.empty() ||
+        !std::ranges::all_of(flush_text, [](char c) { return c >= '0' && c <= '9'; }) ||
+        !std::ranges::all_of(partition_text, [](char c) { return c >= '0' && c <= '9'; })) {
+        return std::nullopt;
+    }
+    const auto flush = parse_unsigned(flush_text);
+    const auto partition = parse_unsigned(partition_text);
+    if (flush == 0 || partition > max_partitions) {
+        return std::nullopt;
+    }
+    return std::pair{flush, static_cast<std::uint32_t>(partition)};
+}
+
 void validate_runs(const Catalogue& cat)
 {
     std::unordered_set<std::string_view> registered;
     std::uint64_t rows = 0;
     std::uint64_t bytes = 0;
     std::uint64_t largest = 0;
-    std::uint64_t flush = 1;
-    std::optional<std::uint32_t> previous;
+    std::uint64_t detected_flushes = 0;
+    std::optional<std::uint64_t> previous_flush;
+    std::optional<std::uint32_t> previous_partition;
     for (const auto& ref : cat.runs) {
         const auto& info = ref.info;
         validate_domain(info.domain);
@@ -183,22 +225,33 @@ void validate_runs(const Catalogue& cat)
             info.largest_record > max_record_bytes || info.largest_record >= info.frames.bytes) {
             throw std::runtime_error("invalid registered launch run: " + ref.file);
         }
-        const auto partition = info.domain.partition;
-        if (previous && (partition <= *previous || ref.file != source_run_name(flush, partition))) {
-            flush = add_count(flush, 1);
-            previous.reset();
+        const auto identity = parse_source_run_name(ref.file);
+        if (!identity || identity->second != info.domain.partition) {
+            throw std::runtime_error("registered run name does not carry its source identity: " + ref.file);
         }
-        if (ref.file != source_run_name(flush, partition)) {
-            throw std::runtime_error("registered run order does not match source flushes");
+        const auto name_flush = identity->first;
+        const auto partition = identity->second;
+        if (!previous_flush) {
+            if (name_flush != 1) {
+                throw std::runtime_error("registered source runs must start at flush 1");
+            }
+        } else if (name_flush == *previous_flush) {
+            if (!previous_partition || partition <= *previous_partition) {
+                throw std::runtime_error("registered run order does not match source flushes");
+            }
+        } else if (name_flush != *previous_flush + 1) {
+            throw std::runtime_error("registered source flush numbers are not consecutive");
         }
-        previous = partition;
+        previous_flush = name_flush;
+        previous_partition = partition;
+        detected_flushes = std::max(detected_flushes, name_flush);
         rows = add_count(rows, info.rows);
         bytes = add_count(bytes, info.frames.bytes);
         largest = std::max(largest, info.frames.records);
     }
     if (bytes != cat.metrics.source_bytes || largest != cat.metrics.largest_source_groups ||
         (cat.runs.empty() != (cat.metrics.routing_peak == 0)) ||
-        (!cat.runs.empty() && (rows != cat.metrics.input_rows || flush != cat.metrics.flushes)) ||
+        (!cat.runs.empty() && (rows != cat.metrics.input_rows || detected_flushes != cat.metrics.flushes)) ||
         (cat.runs.empty() && cat.metrics.flushes != 0)) {
         throw std::runtime_error("registered spill totals do not match ingest frontier");
     }

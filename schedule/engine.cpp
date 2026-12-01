@@ -15,6 +15,25 @@ constexpr std::array events{
     Event::after_merge_write,
     Event::after_result_write,
     Event::after_result_commit,
+    Event::after_convert_record,
+    Event::after_convert_write,
+    Event::after_convert_commit,
+};
+
+// Accepted spellings for the conversion fault events. The canonical names
+// mirror the source/result event vocabulary; the "conversion" aliases are
+// accepted for tooling that phrases the operation as conversion.
+struct EventAlias {
+    std::string_view name;
+    Event event;
+};
+constexpr std::array event_aliases{
+    EventAlias{"after-conversion-record", Event::after_convert_record},
+    EventAlias{"after-conversion-write", Event::after_convert_write},
+    EventAlias{"after-conversion-commit", Event::after_convert_commit},
+    EventAlias{"after-upgrade-record", Event::after_convert_record},
+    EventAlias{"after-upgrade-write", Event::after_convert_write},
+    EventAlias{"after-upgrade-commit", Event::after_convert_commit},
 };
 
 void init_directory(const fs::path& workspace)
@@ -133,6 +152,9 @@ std::string_view event_name(Event event)
     case Event::after_merge_write: return "after-merge-write";
     case Event::after_result_write: return "after-result-write";
     case Event::after_result_commit: return "after-result-commit";
+    case Event::after_convert_record: return "after-convert-record";
+    case Event::after_convert_write: return "after-convert-write";
+    case Event::after_convert_commit: return "after-convert-commit";
     }
     throw std::invalid_argument("unknown execution event");
 }
@@ -140,10 +162,15 @@ std::string_view event_name(Event event)
 Event parse_event(std::string_view name)
 {
     const auto item = std::ranges::find_if(events, [name](Event event) { return event_name(event) == name; });
-    if (item == events.end()) {
-        throw std::invalid_argument("unknown fault event: " + std::string(name));
+    if (item != events.end()) {
+        return *item;
     }
-    return *item;
+    const auto alias = std::ranges::find_if(event_aliases,
+                                            [name](const EventAlias& entry) { return entry.name == name; });
+    if (alias != event_aliases.end()) {
+        return alias->event;
+    }
+    throw std::invalid_argument("unknown fault event: " + std::string(name));
 }
 
 Catalogue start(const Request& request, FaultHook hook)

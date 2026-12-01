@@ -15,7 +15,7 @@ public:
     Catalogue catalogue;
 private:
     FaultHook hook_;
-    std::array<std::uint64_t, 7> counts_{};
+    std::array<std::uint64_t, static_cast<std::size_t>(Event::after_convert_commit) + 1> counts_{};
 };
 
 void ingest(Execution& execution);

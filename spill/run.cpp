@@ -1,6 +1,7 @@
 #include "spill/run.hpp"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <utility>
 
@@ -15,6 +16,30 @@ std::string make_header(const Plan& plan, RunDomain domain)
     out.u64(plan.keys().fingerprint());
     out.text(plan.descriptor());
     return out.bytes();
+}
+
+std::span<const std::string_view> run_magic_span()
+{
+    static constexpr std::array<std::string_view, 2> magics{run_magic, run_magic_v2};
+    return std::span<const std::string_view>(magics);
+}
+
+RunEncoding encoding_from_magic(std::string_view magic, std::uint32_t version,
+                               const fs::path& path)
+{
+    if (magic == run_magic) {
+        if (version != run_frame_version_v1) {
+            throw std::runtime_error("unsupported v1 spill frame version: " + path.string());
+        }
+        return RunEncoding::v1;
+    }
+    if (magic == run_magic_v2) {
+        if (version != run_frame_version_v2) {
+            throw std::runtime_error("unsupported v2 spill frame version: " + path.string());
+        }
+        return RunEncoding::v2;
+    }
+    throw std::runtime_error("unexpected spill magic: " + path.string());
 }
 
 RunDomain read_domain(std::string_view header)
@@ -50,6 +75,19 @@ void check_key(const Key& key, const Plan& plan, RunDomain domain, const std::op
 }
 }
 
+RunEncoding sniff_run_encoding(const fs::path& path)
+{
+    FileReader file(path);
+    const auto magic = file.exact(8);
+    if (magic == run_magic) {
+        return RunEncoding::v1;
+    }
+    if (magic == run_magic_v2) {
+        return RunEncoding::v2;
+    }
+    throw std::runtime_error("unrecognized spill run kind: " + path.string());
+}
+
 void validate_domain(RunDomain domain)
 {
     if (domain.partitions == 0 || domain.partitions > max_partitions ||
@@ -73,9 +111,17 @@ bool artifact_name(std::string_view filename) noexcept
     return true;
 }
 
-RunWriter::RunWriter(const fs::path& path, const Plan& plan, RunDomain domain)
-    : plan_(plan), domain_(domain), frame_(path, run_magic, make_header(plan, domain))
+RunWriter::RunWriter(const fs::path& path, const Plan& plan, RunDomain domain,
+                     RunEncoding encoding)
+    : plan_(plan), domain_(domain), encoding_(encoding),
+      frame_(path, run_magic_for(encoding), make_header(plan, domain),
+             run_version_for(encoding))
 {
+}
+
+RunEncoding RunWriter::encoding() const noexcept
+{
+    return encoding_;
 }
 
 void RunWriter::append(const PartialRow& row)
@@ -88,7 +134,11 @@ void RunWriter::append(const PartialRow& row)
     const auto total = add_count(rows_, row.partial.rows);
     Encoder out;
     out.text(row.key.bytes);
-    put_partial(out, row.partial);
+    if (encoding_ == RunEncoding::v1) {
+        put_partial(out, row.partial);
+    } else {
+        put_partial_tiered(out, row.partial);
+    }
     frame_.append(out.bytes());
     previous_ = row.key;
     rows_ = total;
@@ -101,8 +151,10 @@ RunInfo RunWriter::finish()
 }
 
 RunReader::RunReader(const fs::path& path, const Plan* expected_plan, std::optional<RunInfo> expected)
-    : frame_(path, run_magic), domain_(read_domain(frame_.header())),
-      plan_(read_plan(frame_.header())), expected_(expected)
+    : frame_(path, run_magic_span()), domain_(read_domain(frame_.header())),
+      plan_(read_plan(frame_.header())),
+      encoding_(encoding_from_magic(frame_.magic(), frame_.version(), path)),
+      expected_(expected)
 {
     if (expected_plan && expected_plan->descriptor() != plan_.descriptor()) {
         throw std::runtime_error("run query layout mismatch: " + path.string());
@@ -122,6 +174,11 @@ RunDomain RunReader::domain() const noexcept
     return domain_;
 }
 
+RunEncoding RunReader::encoding() const noexcept
+{
+    return encoding_;
+}
+
 std::optional<PartialRow> RunReader::next()
 {
     const auto bytes = frame_.next();
@@ -135,7 +192,8 @@ std::optional<PartialRow> RunReader::next()
     largest_record_ = std::max<std::uint64_t>(largest_record_, bytes->size());
     Key key{std::string(in.text(max_record_bytes / 2))};
     check_key(key, plan_, domain_, previous_);
-    auto state = get_partial(in, plan_);
+    auto state = encoding_ == RunEncoding::v1 ? get_partial(in, plan_)
+                                             : get_partial_tiered(in, plan_);
     in.end();
     if (state.rows == 0) {
         throw std::runtime_error("decoded run contained an empty group");

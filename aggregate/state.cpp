@@ -1,6 +1,7 @@
 #include "aggregate/state.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -28,6 +29,26 @@ bool possible_sum(const Measure& measure)
     return measure.sum >= count * std::numeric_limits<std::int64_t>::min() &&
            measure.sum <= count * std::numeric_limits<std::int64_t>::max();
 }
+
+constexpr std::uint8_t tier_none = static_cast<std::uint8_t>(SumTier::none);
+constexpr std::uint8_t tier_narrow = static_cast<std::uint8_t>(SumTier::narrow);
+constexpr std::uint8_t tier_wide = static_cast<std::uint8_t>(SumTier::wide);
+}
+
+bool fits_int64(Wide value) noexcept
+{
+    return value >= static_cast<Wide>(std::numeric_limits<std::int64_t>::min()) &&
+           value <= static_cast<Wide>(std::numeric_limits<std::int64_t>::max());
+}
+
+SumTier tier_for_measure(const Measure& measure) noexcept
+{
+    // A zero non-NULL count means every input was NULL: the "no valid value"
+    // tier. It is deliberately separate from count > 0 with an exact zero sum.
+    if (measure.count == 0) {
+        return SumTier::none;
+    }
+    return fits_int64(measure.sum) ? SumTier::narrow : SumTier::wide;
 }
 
 Partial::Partial(const Plan& plan) : measures(plan.measures().size())
@@ -113,6 +134,67 @@ Partial get_partial(Decoder& input, const Plan& plan)
     for (auto& measure : partial.measures) {
         measure.count = input.u64();
         measure.sum = input.wide();
+    }
+    validate_partial(partial, plan);
+    return partial;
+}
+
+void put_measure_tiered(Encoder& output, const Measure& measure)
+{
+    output.u64(measure.count);
+    const auto tier = tier_for_measure(measure);
+    output.u8(static_cast<std::uint8_t>(tier));
+    switch (tier) {
+    case SumTier::none:
+        // No sum payload: count == 0 is the all-NULL state.
+        break;
+    case SumTier::narrow: {
+        // Store the int64 two's-complement bit pattern as a little-endian u64.
+        const auto bits = std::bit_cast<std::uint64_t>(static_cast<std::int64_t>(measure.sum));
+        output.u64(bits);
+        break;
+    }
+    case SumTier::wide:
+        output.wide(measure.sum);
+        break;
+    }
+}
+
+Measure get_measure_tiered(Decoder& input)
+{
+    Measure measure;
+    measure.count = input.u64();
+    const auto tag = input.u8();
+    if (tag == tier_none) {
+        if (measure.count != 0) {
+            throw std::runtime_error("tiered partial none tier with nonzero count");
+        }
+        measure.sum = 0;
+    } else if (tag == tier_narrow) {
+        const auto bits = input.u64();
+        measure.sum = static_cast<Wide>(std::bit_cast<std::int64_t>(bits));
+    } else if (tag == tier_wide) {
+        measure.sum = input.wide();
+    } else {
+        throw std::runtime_error("unknown tiered partial sum tag");
+    }
+    return measure;
+}
+
+void put_partial_tiered(Encoder& output, const Partial& partial)
+{
+    output.u64(partial.rows);
+    for (const auto& measure : partial.measures) {
+        put_measure_tiered(output, measure);
+    }
+}
+
+Partial get_partial_tiered(Decoder& input, const Plan& plan)
+{
+    Partial partial(plan);
+    partial.rows = input.u64();
+    for (auto& measure : partial.measures) {
+        measure = get_measure_tiered(input);
     }
     validate_partial(partial, plan);
     return partial;
