@@ -11,7 +11,7 @@ constexpr auto no_field = UINT32_MAX;
 
 bool needs_integer(Operation op)
 {
-    return op == Operation::sum || op == Operation::average;
+    return op == Operation::sum || op == Operation::average || op == Operation::variance;
 }
 
 Expression parse_expression(const Schema& schema, std::string_view spec)
@@ -39,6 +39,9 @@ Expression parse_expression(const Schema& schema, std::string_view spec)
     }
     if (op == "avg") {
         return {alias, Operation::average, field};
+    }
+    if (op == "varpop" || op == "variance") {
+        return {alias, Operation::variance, field};
     }
     throw std::invalid_argument("unknown aggregate operation: " + std::string(op));
 }
@@ -68,6 +71,7 @@ std::string_view operation_name(Operation op)
     case Operation::count: return "count";
     case Operation::sum: return "sum";
     case Operation::average: return "avg";
+    case Operation::variance: return "varpop";
     }
     throw std::invalid_argument("unknown aggregate operation");
 }

@@ -106,6 +106,7 @@ private:
 struct RefTotal {
     std::uint64_t count = 0;
     Wide sum = 0;
+    U256 squares;
 };
 
 class RefAggregate {
@@ -130,7 +131,11 @@ public:
             auto& total = totals_[index];
             ++total.count;
             if (expression.operation != Operation::count) {
-                total.sum += static_cast<Wide>(std::get<std::int64_t>(value));
+                const auto number = static_cast<Wide>(std::get<std::int64_t>(value));
+                total.sum += number;
+                if (expression.operation == Operation::variance) {
+                    total.squares.add(U256::square_signed(number));
+                }
             }
         }
     }
@@ -150,6 +155,11 @@ public:
         }
         if (operation == Operation::sum) {
             return total.sum;
+        }
+        if (operation == Operation::variance) {
+            // Same exact reduced fraction as the production finalizer.
+            const Measure snapshot{total.count, total.sum, total.squares};
+            return variance_fraction(snapshot);
         }
         const auto residual = total.sum % static_cast<Wide>(total.count);
         const auto remainder = static_cast<std::uint64_t>(residual < 0 ? -residual : residual);

@@ -8,7 +8,7 @@ printf 'k:text\tv:int\nb\t5\na\t10\na\t\\N\nb\t7\n\\N\t0\nc\t\\N\n' > input.tsv
 "$fq" pack --input input.tsv --output input.fqbatch --batch-rows 2
 "$fq" unpack --input input.fqbatch > unpacked.tsv
 cmp input.tsv unpacked.tsv
-query=(--group k --agg n=count --agg present=count:v --agg s=sum:v --agg a=avg:v)
+query=(--group k --agg n=count --agg present=count:v --agg s=sum:v --agg a=avg:v --agg vp=varpop:v)
 "$fq" run --work mem --input input.fqbatch --budget 8192 --partitions 3 --fan-in 2 "${query[@]}" > mem.status
 "$fq" run --work disk --input input.fqbatch --budget 210 --partitions 3 --fan-in 2 "${query[@]}" > disk.status
 grep -Fx 'flushes=0' mem.status
@@ -19,7 +19,7 @@ grep -Eq '^flushes=[1-9]' disk.status
 cmp mem.tsv disk.tsv
 cmp disk.tsv file.tsv
 cmp mem/final.fqresult disk/final.fqresult
-printf 'k\tn\tpresent\ts\ta\n\\N\t1\t1\t0\t0/1\na\t2\t1\t10\t10/1\nb\t2\t2\t12\t6/1\nc\t1\t0\t\\N\t\\N\n' > expected
+printf 'k\tn\tpresent\ts\ta\tvp\n\\N\t1\t1\t0\t0/1\t0/1\na\t2\t1\t10\t10/1\t0/1\nb\t2\t2\t12\t6/1\t1/1\nc\t1\t0\t\\N\t\\N\t\\N\n' > expected
 cmp expected disk.tsv
 "$fq" read-run --input "$(find disk -name 'src-1-*.fqspill')" > partial.tsv
 "$fq" verify --work disk | grep 'registered_rows=6'

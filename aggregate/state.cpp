@@ -28,6 +28,16 @@ bool possible_sum(const Measure& measure)
     return measure.sum >= count * std::numeric_limits<std::int64_t>::min() &&
            measure.sum <= count * std::numeric_limits<std::int64_t>::max();
 }
+
+// For each of count samples, x^2 <= 2^126, so the accumulated sum of squares
+// stays below count * 2^126.
+bool possible_squares(const Measure& measure)
+{
+    U256 limit;
+    limit = U256::from_u128(static_cast<UWide>(1) << 126)
+                .multiply(measure.count);
+    return measure.squares.compare(limit) <= 0;
+}
 }
 
 Partial::Partial(const Plan& plan) : measures(plan.measures().size())
@@ -61,7 +71,9 @@ void BatchMeasures::add(Partial& partial, std::size_t row) const
         auto& measure = partial.measures[index];
         measure.count = add_count(measure.count, 1);
         if (!lane.integers.empty()) {
-            measure.sum = add_wide(measure.sum, lane.integers[row]);
+            const auto value = lane.integers[row];
+            measure.sum = add_wide(measure.sum, value);
+            measure.squares.add(U256::square_signed(value));
         }
     }
     partial.rows = total;
@@ -77,7 +89,11 @@ void validate_partial(const Partial& partial, const Plan& plan)
         if (measure.count > partial.rows) {
             throw std::runtime_error("partial count exceeds group row count");
         }
-        if (plan.measures()[index].sums ? !possible_sum(measure) : measure.sum != 0) {
+        if (plan.measures()[index].sums) {
+            if (!possible_sum(measure) || !possible_squares(measure)) {
+                throw std::runtime_error("partial sum inconsistent with measure width or count");
+            }
+        } else if (measure.sum != 0 || !measure.squares.is_zero()) {
             throw std::runtime_error("partial sum inconsistent with measure width or count");
         }
     }
@@ -93,6 +109,7 @@ void merge_partial(Partial& destination, const Partial& source, const Plan& plan
         const auto& right = source.measures[index];
         left.count = add_count(left.count, right.count);
         left.sum = add_wide(left.sum, right.sum);
+        left.squares.add(right.squares);
     }
     destination.rows = total;
 }
@@ -103,6 +120,7 @@ void put_partial(Encoder& output, const Partial& partial)
     for (const auto& measure : partial.measures) {
         output.u64(measure.count);
         output.wide(measure.sum);
+        output.u256(measure.squares);
     }
 }
 
@@ -113,6 +131,7 @@ Partial get_partial(Decoder& input, const Plan& plan)
     for (auto& measure : partial.measures) {
         measure.count = input.u64();
         measure.sum = input.wide();
+        measure.squares = input.u256();
     }
     validate_partial(partial, plan);
     return partial;
@@ -126,6 +145,29 @@ Fraction fraction(Wide sum, std::uint64_t count)
     const auto residual = static_cast<std::uint64_t>(magnitude(sum) % count);
     const auto divisor = std::gcd(residual, count);
     return {sum / static_cast<Wide>(divisor), count / divisor};
+}
+
+BigFraction variance_fraction(const Measure& measure)
+{
+    if (measure.count == 0) {
+        throw std::invalid_argument("variance denominator cannot be zero");
+    }
+    const auto n = measure.count;
+    // Numerator A = n * sum(x^2) - (sum x)^2 = n^2 * population variance >= 0.
+    const auto numerator = measure.squares.multiply(n)
+                               .subtract(U256::square_signed(measure.sum));
+    // gcd(A, n^2) = g1 * g2 with g1 = gcd(A, n), g2 = gcd(A / g1, g1); this
+    // keeps every divisor inside 64 bits instead of forming n^2 directly.
+    const auto g1 = gcd_u256(numerator, n);
+    const auto reduced = numerator.divide(g1);
+    const auto g2 = gcd_u256(reduced, g1);
+    const auto b = n / g1;
+    const auto c = g1 / g2;
+    const auto denominator_wide = static_cast<UWide>(c) * static_cast<UWide>(b) * b;
+    if (denominator_wide > std::numeric_limits<std::uint64_t>::max()) {
+        throw std::overflow_error("variance denominator exceeds 64-bit width");
+    }
+    return {reduced.divide(g2), static_cast<std::uint64_t>(denominator_wide)};
 }
 
 std::vector<Value> finalize(const Plan& plan, const Partial& partial)
@@ -145,8 +187,10 @@ std::vector<Value> finalize(const Plan& plan, const Partial& partial)
             values.emplace_back(std::monostate{});
         } else if (output.operation == Operation::sum) {
             values.emplace_back(measure.sum);
-        } else {
+        } else if (output.operation == Operation::average) {
             values.emplace_back(fraction(measure.sum, measure.count));
+        } else {
+            values.emplace_back(variance_fraction(measure));
         }
     }
     return values;
@@ -178,6 +222,9 @@ std::string value_text(const Value& value)
     }
     if (const auto* ratio = std::get_if<Fraction>(&value)) {
         return wide_text(ratio->numerator) + "/" + std::to_string(ratio->denominator);
+    }
+    if (const auto* ratio = std::get_if<BigFraction>(&value)) {
+        return ratio->numerator.decimal() + "/" + std::to_string(ratio->denominator);
     }
     return "\\N";
 }

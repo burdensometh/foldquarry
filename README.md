@@ -1,6 +1,6 @@
 # FoldQuarry
 
-FoldQuarry is a Linux C++20 group-by engine with typed column batches, an open-addressed group table, and bounded fan-in external reduction. It groups nullable integer and byte-string keys, with composite keys and a global aggregate supported. The operator implements COUNT(*), COUNT(field), SUM(int) and AVG(int). Shared source measures use one partial state per field.
+FoldQuarry is a Linux C++20 group-by engine with typed column batches, an open-addressed group table, and bounded fan-in external reduction. It groups nullable integer and byte-string keys, with composite keys and a global aggregate supported. The operator implements COUNT(*), COUNT(field), SUM(int), AVG(int) and VARPOP(int), the exact population variance. Shared source measures use one partial state per field.
 
 ## Build and run
 
@@ -20,14 +20,14 @@ Choose unused demo and benchmark directories. Release and sanitizer builds are i
 ./build/fq pack --input demo/fixture.tsv --output /tmp/input.fqbatch --batch-rows 3
 ./build/fq run --input /tmp/input.fqbatch --work /tmp/query --group region,bucket \
   --agg rows=count --agg valid=count:amount --agg total=sum:amount --agg mean=avg:amount \
-  --budget 512 --partitions 5 --fan-in 3
+  --agg spread=varpop:amount --budget 512 --partitions 5 --fan-in 3
 ./build/fq inspect --work /tmp/query
 ./build/fq export --work /tmp/query
 ./build/fq verify --work /tmp/query
 ./build/fq reconcile --work /tmp/query
 ```
 
-TSV starts with tab-separated name:int or name:text declarations. An unescaped \N represents NULL. Text has escapes for backslash, tab, newline, carriage return and NUL. Empty text and NULL are distinct. The group flag uses comma-separated field names or - for global aggregation. Output follows canonical ascending key order with NULL first, signed numeric order and unsigned byte order for text. SUM and AVG ignore NULL. Their output is NULL if the group has no non-NULL numeric inputs. AVG is a reduced fraction, including the denominator /1 when integral. An empty grouped relation has no groups. An empty global aggregate has one row.
+TSV starts with tab-separated name:int or name:text declarations. An unescaped \N represents NULL. Text has escapes for backslash, tab, newline, carriage return and NUL. Empty text and NULL are distinct. The group flag uses comma-separated field names or - for global aggregation. Output follows canonical ascending key order with NULL first, signed numeric order and unsigned byte order for text. SUM and AVG ignore NULL. Their output is NULL if the group has no non-NULL numeric inputs. AVG is a reduced fraction, including the denominator /1 when integral. VARPOP is the population variance of the non-NULL inputs as an exact reduced fraction (n*sum(x^2) - (sum x)^2)/n^2 with an unsigned 256-bit numerator, so values near both int64 ends keep their full precision; it is NULL for an all-NULL group and 0/1 for a single valid sample. An empty grouped relation has no groups. An empty global aggregate has one row.
 
 The direct library entry points are fq::start, fq::resume and fq::audit in schedule/engine.hpp. fq::BatchReader/Writer, fq::RunReader/Writer and fq::ResultReader/Writer provide the native v1 file entry points. Run readers verify the plan, ordering, domain and integrity. fq::reconcile uses a bounded independent scalar sort and aggregation over the sealed input, then compares typed values group by group against the published result.
 

@@ -17,6 +17,10 @@ void put_values(Encoder& out, const std::vector<Value>& values)
             out.u8(1);
             out.wide(ratio->numerator);
             out.u64(ratio->denominator);
+        } else if (const auto* big = std::get_if<BigFraction>(&value)) {
+            out.u8(1);
+            out.u256(big->numerator);
+            out.u64(big->denominator);
         } else {
             out.u8(0);
         }
@@ -40,10 +44,18 @@ std::vector<Value> get_values(Decoder& in, const Plan& plan)
         if (valid != 1) {
             throw std::runtime_error("invalid result validity marker");
         }
-        const auto numerator = in.wide();
         if (binding.operation == Operation::sum) {
-            values.emplace_back(numerator);
+            values.emplace_back(in.wide());
+        } else if (binding.operation == Operation::variance) {
+            const auto numerator = in.u256();
+            const auto denominator = in.u64();
+            if (denominator == 0 ||
+                gcd_u256(numerator, denominator) != 1) {
+                throw std::runtime_error("noncanonical result fraction");
+            }
+            values.emplace_back(BigFraction{numerator, denominator});
         } else {
+            const auto numerator = in.wide();
             const auto denominator = in.u64();
             if (denominator == 0 || fraction(numerator, denominator).denominator != denominator) {
                 throw std::runtime_error("noncanonical result fraction");
@@ -66,6 +78,7 @@ struct ObservedMeasure {
     const Value* count = nullptr;
     const Value* sum = nullptr;
     const Value* average = nullptr;
+    const Value* variance = nullptr;
 };
 
 void observe(const Value*& prior, const Value& value)
@@ -92,6 +105,7 @@ void validate_result_values(const Plan& plan, std::span<const Value> values)
         case Operation::count: observe(field.count, value); break;
         case Operation::sum: observe(field.sum, value); break;
         case Operation::average: observe(field.average, value); break;
+        case Operation::variance: observe(field.variance, value); break;
         case Operation::count_all: break;
         }
     }
@@ -104,7 +118,7 @@ void validate_result_values(const Plan& plan, std::span<const Value> values)
         if (all && count > std::get<std::uint64_t>(*all)) {
             throw std::runtime_error("result field count exceeds group count");
         }
-        for (const auto* value : {field.sum, field.average}) {
+        for (const auto* value : {field.sum, field.average, field.variance}) {
             if (value && (count == 0) != std::holds_alternative<std::monostate>(*value)) {
                 throw std::runtime_error("result validity disagrees with field count");
             }
@@ -112,6 +126,10 @@ void validate_result_values(const Plan& plan, std::span<const Value> values)
         if (count != 0 && field.sum && field.average &&
             fraction(std::get<Wide>(*field.sum), count) != std::get<Fraction>(*field.average)) {
             throw std::runtime_error("result average disagrees with sum and field count");
+        }
+        if (count == 1 && field.variance &&
+            *field.variance != Value{BigFraction{U256{}, 1}}) {
+            throw std::runtime_error("result variance of one sample must be zero");
         }
     }
 }

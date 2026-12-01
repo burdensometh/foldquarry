@@ -1,7 +1,7 @@
-region	bucket	rows	valid	total	mean
-\N	1	2	2	3	3/2
-	3	1	1	0	0/1
-east\0delta	2	2	2	-2	-1/1
-north	-4	2	0	\N	\N
-west	2	4	3	18446744073709551613	18446744073709551613/3
-west	7	1	1	-5	-5/1
+region	bucket	rows	valid	total	mean	spread
+\N	1	2	2	3	3/2	49/4
+	3	1	1	0	0/1	0/1
+east\0delta	2	2	2	-2	-1/1	4/1
+north	-4	2	0	\N	\N	\N
+west	2	4	3	18446744073709551613	18446744073709551613/3	170141183460469231731687303715884105728/9
+west	7	1	1	-5	-5/1	0/1

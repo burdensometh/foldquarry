@@ -1,5 +1,7 @@
 #include "spill/bytes.hpp"
 
+#include "spill/uint256.hpp"
+
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -39,6 +41,13 @@ void Encoder::wide(Wide value)
     const auto bits = std::bit_cast<UWide>(value);
     u64(static_cast<std::uint64_t>(bits));
     u64(static_cast<std::uint64_t>(bits >> 64));
+}
+
+void Encoder::u256(const U256& value)
+{
+    for (const auto limb : value.limb) {
+        u64(limb);
+    }
 }
 
 void Encoder::raw(std::string_view value)
@@ -106,6 +115,15 @@ Wide Decoder::wide()
     const auto low = u64();
     const auto high = u64();
     return std::bit_cast<Wide>((static_cast<UWide>(high) << 64) | low);
+}
+
+U256 Decoder::u256()
+{
+    U256 value;
+    for (auto& limb : value.limb) {
+        limb = u64();
+    }
+    return value;
 }
 
 std::string_view Decoder::text(std::size_t limit)

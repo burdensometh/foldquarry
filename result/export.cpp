@@ -108,7 +108,7 @@ RunInfo export_run(const fs::path& file, std::ostream& out)
         const auto& name = plan.schema().at(measure.field).name;
         out << '\t' << name << ":count";
         if (measure.sums) {
-            out << '\t' << name << ":sum";
+            out << '\t' << name << ":sum" << '\t' << name << ":squares";
         }
     }
     out << '\n';
@@ -119,7 +119,7 @@ RunInfo export_run(const fs::path& file, std::ostream& out)
             const auto& measure = row->partial.measures[index];
             out << '\t' << measure.count;
             if (plan.measures()[index].sums) {
-                out << '\t' << wide_text(measure.sum);
+                out << '\t' << wide_text(measure.sum) << '\t' << measure.squares.decimal();
             }
         }
         out << '\n';

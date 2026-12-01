@@ -5,7 +5,9 @@
 #include <optional>
 
 namespace fq {
-enum class Operation : std::uint8_t { count_all = 1, count = 2, sum = 3, average = 4 };
+enum class Operation : std::uint8_t {
+    count_all = 1, count = 2, sum = 3, average = 4, variance = 5
+};
 
 struct Expression {
     std::string name;

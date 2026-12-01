@@ -2,6 +2,7 @@
 #include "column/archive.hpp"
 #include "column/text.hpp"
 #include "keys/project.hpp"
+#include "result/reconcile.hpp"
 #include "schedule/engine.hpp"
 
 #include <algorithm>
@@ -326,6 +327,260 @@ std::string decimal(Wide value)
     return negative ? "-" + digits : digits;
 }
 
+void variance_suite()
+{
+    TempDir temp;
+    // Direct checks of the exact 256-bit arithmetic underneath the aggregate.
+    U256 squared = U256::square_signed(static_cast<Wide>(hi));
+    require(squared.decimal() ==
+            "85070591730234615847396907784232501249", "square of int64 maximum");
+    squared = U256::square_signed(static_cast<Wide>(lo));
+    require(squared.decimal() ==
+            "85070591730234615865843651857942052864", "square of int64 minimum");
+    // A 101-bit value whose 201-bit square spans all four limbs; the same
+    // general path is used when squaring a 128-bit group sum.
+    const auto wide_input = static_cast<Wide>((static_cast<UWide>(1) << 100) + 9);
+    require(U256::square_signed(wide_input).decimal() ==
+            "1606938044258990275541962092363980313326311123009733492998225",
+            "four-limb signed square");
+    require(gcd_u256(U256::square_signed(wide_input), 25) == 25,
+            "256-bit gcd against a 64-bit value");
+
+    const Schema schema({{"g", Type::text}, {"v", Type::integer}});
+    const std::array group_cols{std::string("g")};
+    const std::array expressions{std::string("present=count:v"), std::string("s=sum:v"),
+        std::string("m=avg:v"), std::string("vp=varpop:v"), std::string("v2=variance:v")};
+    const auto plan = Plan::bind(schema, group_cols, expressions);
+    require(plan.measures().size() == 1, "variance shares the numeric measure slot");
+    require(plan.outputs()[3].operation == Operation::variance &&
+            plan.outputs()[4].operation == Operation::variance, "varpop and variance names");
+    require(Plan::decode(plan.descriptor()).descriptor() == plan.descriptor(), "variance plan roundtrip");
+    rejects([&] {
+        const std::array bad{std::string("x=varpop:g")};
+        static_cast<void>(Plan::bind(schema, group_cols, bad));
+    }, "numeric aggregate needs int column");
+
+    // Two partials with different non-NULL sample counts for the same group,
+    // as produced by two spill components that saw different NULL patterns.
+    Batch left(schema);
+    left.append(std::array<Cell, 2>{std::string("k"), std::int64_t(5)});
+    left.append(std::array<Cell, 2>{std::string("k"), std::monostate{}});
+    left.append(std::array<Cell, 2>{std::string("k"), std::int64_t(7)});
+    Batch right(schema);
+    right.append(std::array<Cell, 2>{std::string("k"), std::monostate{}});
+    right.append(std::array<Cell, 2>{std::string("k"), std::int64_t(3)});
+    Batch whole(schema);
+    for (const auto value : {std::int64_t(5), std::int64_t(7), std::int64_t(3)}) {
+        whole.append(std::array<Cell, 2>{std::string("k"), value});
+    }
+    Partial merged(plan);
+    Partial direct(plan);
+    const BatchMeasures left_values(plan, left);
+    const BatchMeasures right_values(plan, right);
+    const BatchMeasures whole_values(plan, whole);
+    for (std::size_t row = 0; row < left.size(); ++row) {
+        left_values.add(merged, row);
+    }
+    for (std::size_t row = 0; row < right.size(); ++row) {
+        right_values.add(merged, row);
+    }
+    for (std::size_t row = 0; row < whole.size(); ++row) {
+        whole_values.add(direct, row);
+    }
+    const auto& k_measure = merged.measures.front();
+    require(k_measure.count == 3 && k_measure.sum == 15, "merged count and sum");
+    require(variance_fraction(k_measure) == variance_fraction(direct.measures.front()),
+            "merge of unequal sample counts equals whole-group variance");
+    const auto finalized = finalize(plan, merged);
+    require(value_text(finalized[3]) == "8/3" && value_text(finalized[4]) == "8/3",
+            "exact reduced variance fraction");
+    require(value_text(finalized[3]) == value_text(finalize(plan, direct)[3]),
+            "partition independence of the reduced fraction");
+
+    // All-NULL group returns NULL; a single valid sample returns exactly zero.
+    Partial empty_partial(plan);
+    Partial solo_partial(plan);
+    Batch empty_batch(schema);
+    empty_batch.append(std::array<Cell, 2>{std::string("empty"), std::monostate{}});
+    Batch solo_batch(schema);
+    solo_batch.append(std::array<Cell, 2>{std::string("solo"), std::int64_t(11)});
+    const BatchMeasures empty_values(plan, empty_batch);
+    const BatchMeasures solo_values(plan, solo_batch);
+    empty_values.add(empty_partial, 0);
+    solo_values.add(solo_partial, 0);
+    const auto empty_final = finalize(plan, empty_partial);
+    const auto solo_final = finalize(plan, solo_partial);
+    require(value_text(empty_final[3]) == "\\N", "all-NULL group variance is NULL");
+    require(value_text(solo_final[3]) == "0/1", "single-sample variance is zero");
+
+    // Spill codec roundtrip carries the 256-bit accumulator.
+    const auto spill_path = temp.path / "variance.fqspill";
+    const auto key = plan.keys().encode(std::array<Cell, 1>{std::string("k")});
+    RunWriter writer(spill_path, plan, RunDomain{partition_of(key, 4), 4});
+    writer.append({key, merged});
+    const auto info = writer.finish();
+    RunReader reader(spill_path, &plan, info);
+    const auto reread = reader.next();
+    require(reread && reread->partial == merged, "spill preserves squares");
+
+    // Extremes: adjacent int64 endpoints produce a 129-bit numerator, and a
+    // unit gap next to an endpoint keeps a variance of 1/4 instead of collapsing.
+    Batch extreme(schema);
+    for (const auto value : {hi, lo}) {
+        extreme.append(std::array<Cell, 2>{std::string("ends"), static_cast<std::int64_t>(value)});
+    }
+    extreme.append(std::array<Cell, 2>{std::string("high"), hi});
+    extreme.append(std::array<Cell, 2>{std::string("high"), hi - 1});
+    extreme.append(std::array<Cell, 2>{std::string("low"), lo});
+    extreme.append(std::array<Cell, 2>{std::string("low"), lo + 1});
+    const auto extreme_path = temp.path / "extreme.fqbatch";
+    BatchWriter extreme_writer(extreme_path, schema);
+    extreme_writer.append(extreme);
+    static_cast<void>(extreme_writer.finish());
+    U256 expected_difference; // (2^64 - 1)^2 = 2^128 - 2^65 + 1, built limb by limb
+    expected_difference.limb[0] = 1;
+    expected_difference.limb[1] = ~std::uint64_t{1};
+    const std::array extreme_settings{
+        Settings{1 << 20, 1, 16, 15}, Settings{512, 7, 2, 1},
+        Settings{900, 31, 3, 64}, Settings{260, 2, 2, 1}
+    };
+    std::optional<FrameSummary> extreme_identity;
+    for (std::size_t index = 0; index < extreme_settings.size(); ++index) {
+        const auto workspace = temp.path / ("extreme" + std::to_string(index));
+        const auto result = start({workspace, extreme_path, plan, extreme_settings[index]});
+        const auto text = exported(workspace);
+        require(text.find(value_text(BigFraction{expected_difference, 4})) != std::string::npos,
+                "129-bit exact variance numerator survives reduction");
+        require(text.find("1/4") != std::string::npos, "unit-gap variance stays visible");
+        if (extreme_identity) {
+            require(*extreme_identity == result.final, "spill layout and merge order do not change bytes");
+        }
+        extreme_identity = result.final;
+    }
+
+    // Independent small-value oracle across very different spill strategies.
+    const auto oracle_path = temp.path / "oracle.fqbatch";
+    struct Reference {
+        std::uint64_t rows = 0;
+        std::uint64_t valid = 0;
+        std::int64_t sum = 0;
+        std::uint64_t squares = 0;
+    };
+    std::map<std::string, Reference> references;
+    Batch oracle_batch(schema);
+    for (int index = 0; index < 47; ++index) {
+        const auto name = std::string(1, static_cast<char>('a' + index % 4));
+        const bool missing = index % 5 == 0 || name == "d";
+        const auto value = static_cast<std::int64_t>((index * 13) % 29 - 14);
+        auto& ref = references[name];
+        ++ref.rows;
+        if (!missing) {
+            ++ref.valid;
+            ref.sum += value;
+            ref.squares += static_cast<std::uint64_t>(value * value);
+        }
+        oracle_batch.append(std::array<Cell, 2>{name,
+            missing ? Cell{} : Cell{value}});
+    }
+    BatchWriter oracle_writer(oracle_path, schema);
+    oracle_writer.append(oracle_batch);
+    static_cast<void>(oracle_writer.finish());
+    std::ostringstream expected;
+    expected << "g\tpresent\ts\tm\tvp\tv2\n";
+    for (const auto& [name, ref] : references) {
+        expected << name << '\t' << ref.valid << '\t';
+        if (ref.valid == 0) {
+            expected << "\\N\t\\N\t\\N\t\\N\n";
+            continue;
+        }
+        const auto numerator = ref.valid * ref.squares -
+            static_cast<std::uint64_t>(ref.sum * ref.sum);
+        const auto denominator = ref.valid * ref.valid;
+        const auto divisor = std::gcd(numerator, denominator);
+        const auto mean_remainder = static_cast<std::uint64_t>(
+            std::llabs(static_cast<long long>(ref.sum % static_cast<std::int64_t>(ref.valid))));
+        const auto mean_divisor = std::gcd(mean_remainder, ref.valid);
+        expected << ref.sum << '\t' << ref.sum / static_cast<std::int64_t>(mean_divisor) << '/'
+                 << ref.valid / mean_divisor << '\t' << numerator / divisor << '/'
+                 << denominator / divisor << '\t' << numerator / divisor << '/'
+                 << denominator / divisor << '\n';
+    }
+    const std::array oracle_settings{
+        Settings{1 << 20, 1, 16, 15}, Settings{480, 5, 2, 1},
+        Settings{760, 13, 4, 64}, Settings{300, 2, 2, 1}
+    };
+    std::optional<FrameSummary> oracle_identity;
+    for (std::size_t index = 0; index < oracle_settings.size(); ++index) {
+        const auto workspace = temp.path / ("oracle" + std::to_string(index));
+        const auto result = start({workspace, oracle_path, plan, oracle_settings[index]});
+        require(expected.str() == exported(workspace), "independent variance oracle");
+        if (oracle_identity) {
+            require(*oracle_identity == result.final, "identical result bytes across strategies");
+        }
+        oracle_identity = result.final;
+    }
+    const auto reconcile_workspace = temp.path / "oracle0";
+    const auto report = reconcile(reconcile_workspace, ReconcileLimits{});
+    require(report.groups == references.size(), "reconciliation covers every variance group");
+
+    // Global aggregation: empty relation yields NULL variance.
+    const auto empty_path = temp.path / "empty.fqbatch";
+    std::istringstream header_only("g:text\tv:int\n");
+    static_cast<void>(pack_tsv(header_only, empty_path, 2));
+    const std::array global_expr{std::string("vp=varpop:v")};
+    const auto global_plan = Plan::bind(schema, {}, global_expr);
+    const auto global_workspace = temp.path / "global-empty";
+    static_cast<void>(start({global_workspace, empty_path, global_plan, {1, 1, 2, 2}}));
+    require(exported(global_workspace) == "vp\n\\N\n", "global empty variance is NULL");
+
+    // Malformed result files: fractions must be canonical and single-sample variance zero.
+    const auto bad_result = temp.path / "bad.fqresult";
+    FrameWriter bad_frame(bad_result, result_magic, plan.descriptor());
+    Encoder bad_record;
+    bad_record.text(key.bytes);
+    bad_record.u64(1);
+    bad_record.u8(1);
+    bad_record.wide(11);
+    bad_record.u8(1);
+    bad_record.wide(11);
+    bad_record.u64(1);
+    bad_record.u8(1);
+    bad_record.u256(U256::from_u128(2));
+    bad_record.u64(4);
+    bad_record.u8(1);
+    bad_record.u256(U256::from_u128(2));
+    bad_record.u64(4);
+    bad_frame.append(bad_record.bytes());
+    static_cast<void>(bad_frame.publish());
+    rejects([&] {
+        ResultReader bad_reader(bad_result);
+        static_cast<void>(bad_reader.next());
+    }, "noncanonical result fraction");
+
+    const auto zero_denominator = temp.path / "zero-den.fqresult";
+    FrameWriter zero_frame(zero_denominator, result_magic, plan.descriptor());
+    Encoder zero_record;
+    zero_record.text(key.bytes);
+    zero_record.u64(1);
+    zero_record.u8(1);
+    zero_record.wide(11);
+    zero_record.u8(1);
+    zero_record.wide(11);
+    zero_record.u64(1);
+    zero_record.u8(1);
+    zero_record.u256(U256{});
+    zero_record.u64(0);
+    zero_record.u8(1);
+    zero_record.u256(U256{});
+    zero_record.u64(0);
+    zero_frame.append(zero_record.bytes());
+    static_cast<void>(zero_frame.publish());
+    rejects([&] {
+        ResultReader zero_reader(zero_denominator);
+        static_cast<void>(zero_reader.next());
+    }, "noncanonical result fraction");
+}
+
 void oracle_suite()
 {
     TempDir temp;
@@ -396,7 +651,8 @@ int main(int argc, char** argv)
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite},
+            {"variance", variance_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }

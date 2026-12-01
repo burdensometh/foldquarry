@@ -276,7 +276,7 @@ void print_help(std::ostream& out)
         "  fq reconcile --work DIR [--max-rows N] [--max-projection-bytes N]\n"
         "  fq read-run --input FILE\n"
         "  fq export (--work DIR|--input FILE) [--from-cell TOKEN ...] [--limit N]\n\n"
-        "Operations: count (all rows), count:FIELD, sum:FIELD, avg:FIELD.\n"
+        "Operations: count (all rows), count:FIELD, sum:FIELD, avg:FIELD, varpop:FIELD.\n"
         "run/resume accept --fault EVENT:N:error|exit for local deterministic checks.\n";
 }
 
