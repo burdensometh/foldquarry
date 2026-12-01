@@ -105,10 +105,12 @@ RunInfo export_run(const fs::path& file, std::ostream& out)
     }
     out << "__rows";
     for (const auto& measure : plan.measures()) {
-        const auto& name = plan.schema().at(measure.field).name;
-        out << '\t' << name << ":count";
+        const auto label = measure.field ? plan.schema().at(*measure.field).name : std::string("rows");
+        const auto condition = condition_text(plan.schema(), measure.condition);
+        const auto suffix = condition.empty() ? std::string() : "[" + condition + "]";
+        out << '\t' << label << suffix << ":count";
         if (measure.sums) {
-            out << '\t' << name << ":sum";
+            out << '\t' << label << suffix << ":sum";
         }
     }
     out << '\n';

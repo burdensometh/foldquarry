@@ -40,10 +40,27 @@ BatchMeasures::BatchMeasures(const Plan& plan, const Batch& batch) : rows_(batch
         throw std::invalid_argument("aggregate batch schema differs from plan");
     }
     lanes_.reserve(plan.measures().size());
+    condition_valid_.reserve(plan.measures().size());
+    condition_values_.reserve(plan.measures().size());
+    partial_layout_.reserve(plan.measures().size());
     for (const auto& measure : plan.measures()) {
-        const auto& column = batch.column(measure.field);
-        lanes_.push_back({column.validity(), measure.sums ? column.integers()
-                                                        : std::span<const std::int64_t>{}});
+        if (measure.field) {
+            const auto& column = batch.column(*measure.field);
+            lanes_.push_back({column.validity(),
+                              measure.sums ? column.integers() : std::span<const std::int64_t>{}});
+        } else {
+            // A conditional COUNT(*) has no value column; every row is a candidate.
+            lanes_.push_back({});
+        }
+        if (measure.condition) {
+            const auto& column = batch.column(measure.condition->field);
+            condition_valid_.push_back(column.validity());
+            condition_values_.push_back(column.integers());
+        } else {
+            condition_valid_.emplace_back();
+            condition_values_.emplace_back();
+        }
+        partial_layout_.push_back(measure);
     }
 }
 
@@ -55,7 +72,19 @@ void BatchMeasures::add(Partial& partial, std::size_t row) const
     const auto total = add_count(partial.rows, 1);
     for (std::size_t index = 0; index < lanes_.size(); ++index) {
         const auto& lane = lanes_[index];
-        if (!lane.valid[row]) {
+        const auto& measure_layout = partial_layout_[index];
+        const auto& condition_valid = condition_valid_[index];
+        if (!condition_valid.empty()) {
+            // A NULL comparison column skips only the outputs bound to that condition.
+            if (!condition_valid[row]) {
+                continue;
+            }
+            if (!compare_matches(measure_layout.condition->compare, condition_values_[index][row],
+                                 measure_layout.condition->value)) {
+                continue;
+            }
+        }
+        if (!lane.valid.empty() && !lane.valid[row]) {
             continue;
         }
         auto& measure = partial.measures[index];
@@ -134,12 +163,12 @@ std::vector<Value> finalize(const Plan& plan, const Partial& partial)
     std::vector<Value> values;
     values.reserve(plan.outputs().size());
     for (const auto& output : plan.outputs()) {
-        if (output.operation == Operation::count_all) {
+        if (output.measure == no_measure) {
             values.emplace_back(partial.rows);
             continue;
         }
         const auto& measure = partial.measures[output.measure];
-        if (output.operation == Operation::count) {
+        if (output.operation == Operation::count_all || output.operation == Operation::count) {
             values.emplace_back(measure.count);
         } else if (measure.count == 0) {
             values.emplace_back(std::monostate{});

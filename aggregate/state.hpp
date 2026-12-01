@@ -40,6 +40,9 @@ private:
     };
     std::size_t rows_;
     std::vector<Lane> lanes_;
+    std::vector<std::span<const std::uint8_t>> condition_valid_;
+    std::vector<std::span<const std::int64_t>> condition_values_;
+    std::vector<MeasureLayout> partial_layout_;
 };
 
 void merge_partial(Partial& destination, const Partial& source, const Plan& plan);

@@ -83,16 +83,16 @@ void validate_result_values(const Plan& plan, std::span<const Value> values)
     for (std::size_t index = 0; index < values.size(); ++index) {
         const auto& binding = plan.outputs()[index];
         const auto& value = values[index];
-        if (binding.operation == Operation::count_all) {
+        if (binding.measure == no_measure) {
             observe(all, value);
             continue;
         }
         auto& field = fields[binding.measure];
         switch (binding.operation) {
+        case Operation::count_all:
         case Operation::count: observe(field.count, value); break;
         case Operation::sum: observe(field.sum, value); break;
         case Operation::average: observe(field.average, value); break;
-        case Operation::count_all: break;
         }
     }
 

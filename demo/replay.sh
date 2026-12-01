@@ -5,7 +5,9 @@ work=$2
 fixture=$(realpath "$(dirname "$(realpath "$0")")")
 mkdir -- "$work"
 work=$(realpath "$work")
-query=(--group region,bucket --agg rows=count --agg valid=count:amount --agg total=sum:amount --agg mean=avg:amount)
+query=(--group region,bucket --agg rows=count --agg valid=count:amount --agg total=sum:amount --agg mean=avg:amount
+  --agg positive=count:amount'>'0 --agg gain=sum:amount'>'0 --agg gain_mean=avg:amount'>'0
+  --agg missing=count:amount'<='0)
 "$fq" pack --input "$fixture/fixture.tsv" --output "$work/rows.fqbatch" --batch-rows 3
 "$fq" unpack --input "$work/rows.fqbatch" > "$work/rows.tsv"
 cmp "$fixture/fixture.tsv" "$work/rows.tsv"

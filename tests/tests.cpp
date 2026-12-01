@@ -184,6 +184,77 @@ void aggregate_suite()
     require(table.drain_sorted().front().partial.rows == 2 && table.empty(), "drain");
 }
 
+void conditional_suite()
+{
+    const auto schema = fixture_schema();
+    const std::array groups{std::string("k")};
+    const std::array expressions{
+        std::string("n=count"),
+        std::string("posn=count:v>0"),
+        std::string("possum=sum:v>0"),
+        std::string("posavg=avg:v>0"),
+        std::string("negsum=sum:v<0"),
+        std::string("big=count:g_v>=3"),
+    };
+    rejects([&] { static_cast<void>(Plan::bind(schema, groups, expressions)); }, "field not found");
+    const std::array bound{
+        std::string("n=count"),
+        std::string("posn=count:v>0"),
+        std::string("possum=sum:v>0"),
+        std::string("posavg=avg:v>0"),
+        std::string("negsum=sum:v<0"),
+        std::string("big=count:bucket>=3"),
+    };
+    const auto plan = Plan::bind(schema, groups, bound);
+    require(plan.measures().size() == 4, "conditions keep independent partial states");
+    require(Plan::decode(plan.descriptor()).descriptor() == plan.descriptor(), "conditional plan roundtrip");
+
+    Batch batch(schema);
+    for (const Cell& value : std::vector<Cell>{std::int64_t(5), std::monostate{}, std::int64_t(-2),
+                                                std::int64_t(7), std::int64_t(3)}) {
+        batch.append(std::array<Cell, 3>{std::string("x"), std::int64_t(8), value});
+    }
+    const BatchMeasures values(plan, batch);
+    Partial total(plan);
+    for (std::size_t row = 0; row < batch.size(); ++row) {
+        values.add(total, row);
+    }
+    // A NULL comparison column skips only the outputs bound to that condition, not the row.
+    require(value_text(finalize(plan, total)[0]) == "5", "unconditional count keeps all rows");
+    require(value_text(finalize(plan, total)[1]) == "3", "conditional count excludes NULL and non-matching");
+    require(value_text(finalize(plan, total)[2]) == "15", "conditional sum");
+    require(value_text(finalize(plan, total)[3]) == "5/1", "conditional average denominator");
+    require(value_text(finalize(plan, total)[4]) == "-2", "second independent condition");
+    require(value_text(finalize(plan, total)[5]) == "5", "conditional COUNT(*) over another field");
+
+    // A row can feed several matching outputs, each retaining its own denominator.
+    const auto row_result = [&](std::size_t row) {
+        Partial one(plan);
+        values.add(one, row);
+        return one;
+    };
+    require(row_result(0).measures[0].count == 1 && row_result(1).measures[0].count == 0 &&
+            row_result(2).measures[2].count == 1, "one row, multiple independent outputs");
+
+    // Partial serialization round-trips every conditional state, keeping counts and denominators.
+    Partial merged(plan);
+    for (std::size_t row = 0; row < 2; ++row) {
+        values.add(merged, row);
+    }
+    Partial tail(plan);
+    for (std::size_t row = 2; row < batch.size(); ++row) {
+        values.add(tail, row);
+    }
+    Encoder encoded;
+    put_partial(encoded, tail);
+    Decoder decoded(encoded.bytes());
+    const auto restored = get_partial(decoded, plan);
+    decoded.end();
+    require(restored == tail, "conditional state roundtrip through spill record");
+    merge_partial(merged, restored, plan);
+    require(finalize(plan, merged) == finalize(plan, total), "merge preserves conditional states");
+}
+
 void spill_suite()
 {
     TempDir temp;
@@ -334,11 +405,33 @@ void oracle_suite()
     const std::array group_cols{std::string("category")};
     const std::array expressions{std::string("n=count"), std::string("non_null=count:amount"),
         std::string("s=sum:amount"), std::string("average=avg:amount")};
-    const auto plan = Plan::bind(schema, group_cols, expressions);
+    struct Condition {
+        const char* label;
+        const char* suffix;
+        bool (*test)(std::int64_t);
+    };
+    constexpr std::array conditions{
+        Condition{"positive", "amount>0", [](std::int64_t value) { return value > 0; }},
+        Condition{"nonnegative", "amount>=0", [](std::int64_t value) { return value >= 0; }},
+        Condition{"small", "amount<10", [](std::int64_t value) { return value < 10; }},
+        Condition{"nonzero", "amount!=0", [](std::int64_t value) { return value != 0; }},
+    };
+    std::array<std::string, 4 + conditions.size() * 3> specs{
+        std::string("n=count"), std::string("non_null=count:amount"),
+        std::string("s=sum:amount"), std::string("average=avg:amount")};
+    for (std::size_t index = 0; index < conditions.size(); ++index) {
+        const auto suffix = std::string(":") + conditions[index].suffix;
+        specs[4 + index * 3 + 0] = std::string(conditions[index].label) + "_n=count:amount" + suffix;
+        specs[4 + index * 3 + 1] = std::string(conditions[index].label) + "_s=sum:amount" + suffix;
+        specs[4 + index * 3 + 2] = std::string(conditions[index].label) + "_a=avg:amount" + suffix;
+    }
+    const auto plan = Plan::bind(schema, group_cols, specs);
     struct Reference {
         std::uint64_t rows = 0;
         std::uint64_t valid = 0;
         Wide sum = 0;
+        std::array<std::uint64_t, 4> conditional_valid{};
+        std::array<Wide, 4> conditional_sum{};
     };
     std::map<std::optional<std::int64_t>, Reference> sorted;
     BatchWriter writer(path, schema);
@@ -355,6 +448,12 @@ void oracle_suite()
             if (value) {
                 ++ref.valid;
                 ref.sum += *value;
+                for (std::size_t index = 0; index < conditions.size(); ++index) {
+                    if (conditions[index].test(*value)) {
+                        ++ref.conditional_valid[index];
+                        ref.conditional_sum[index] += *value;
+                    }
+                }
             }
             data.append(std::array<Cell, 2>{key ? Cell(*key) : Cell{}, value ? Cell(*value) : Cell{}});
         }
@@ -365,16 +464,28 @@ void oracle_suite()
     }
     static_cast<void>(writer.finish());
     std::ostringstream expected;
-    expected << "category\tn\tnon_null\ts\taverage\n";
+    expected << "category\tn\tnon_null\ts\taverage";
+    for (const auto& condition : conditions) {
+        expected << '\t' << condition.label << "_n\t" << condition.label << "_s\t"
+                 << condition.label << "_a";
+    }
+    expected << '\n';
+    const auto write_total = [](std::ostringstream& out, std::uint64_t valid, Wide sum) {
+        if (valid) {
+            const auto modulus = sum % static_cast<Wide>(valid);
+            const auto divisor = std::gcd(static_cast<std::uint64_t>(modulus < 0 ? -modulus : modulus),
+                                          valid);
+            out << decimal(sum) << '\t' << decimal(sum / divisor) << '/' << valid / divisor;
+        } else {
+            out << "\\N\t\\N";
+        }
+    };
     for (const auto& [key, row] : sorted) {
         expected << (key ? std::to_string(*key) : "\\N") << '\t' << row.rows << '\t' << row.valid << '\t';
-        if (row.valid) {
-            const auto modulus = row.sum % static_cast<Wide>(row.valid);
-            const auto divisor = std::gcd(static_cast<std::uint64_t>(modulus < 0 ? -modulus : modulus),
-                                          row.valid);
-            expected << decimal(row.sum) << '\t' << decimal(row.sum / divisor) << '/' << row.valid / divisor;
-        } else {
-            expected << "\\N\t\\N";
+        write_total(expected, row.valid, row.sum);
+        for (std::size_t index = 0; index < conditions.size(); ++index) {
+            expected << '\t' << row.conditional_valid[index] << '\t';
+            write_total(expected, row.conditional_valid[index], row.conditional_sum[index]);
         }
         expected << '\n';
     }
@@ -396,7 +507,8 @@ int main(int argc, char** argv)
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"conditional", conditional_suite}, {"spill", spill_suite},
+            {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }

@@ -51,17 +51,24 @@ public:
     explicit Projection(const Plan& plan) : fields_(plan.keys().fields()),
         key_width_(fields_.size())
     {
+        const auto slot_for = [this](std::size_t field) {
+            const auto found = std::ranges::find(fields_, field);
+            if (found == fields_.end()) {
+                fields_.push_back(field);
+                return fields_.size() - 1;
+            }
+            return static_cast<std::size_t>(found - fields_.begin());
+        };
         for (const auto& expression : plan.expressions()) {
             if (!expression.field) {
                 slots_.push_back(std::nullopt);
-                continue;
-            }
-            const auto found = std::ranges::find(fields_, *expression.field);
-            if (found == fields_.end()) {
-                slots_.push_back(fields_.size());
-                fields_.push_back(*expression.field);
             } else {
-                slots_.push_back(static_cast<std::size_t>(found - fields_.begin()));
+                slots_.push_back(slot_for(*expression.field));
+            }
+            if (expression.condition) {
+                condition_slots_.push_back(slot_for(expression.condition->field));
+            } else {
+                condition_slots_.push_back(std::nullopt);
             }
         }
     }
@@ -86,6 +93,11 @@ public:
         return row.cells.at(slots_.at(output).value());
     }
 
+    [[nodiscard]] const Cell& condition(const RefRow& row, std::size_t output) const
+    {
+        return row.cells.at(condition_slots_.at(output).value());
+    }
+
     [[nodiscard]] int compare(const RefRow& left, const RefRow& right) const
     {
         for (std::size_t field = 0; field < key_width_; ++field) {
@@ -101,6 +113,7 @@ private:
     std::vector<std::size_t> fields_;
     std::size_t key_width_;
     std::vector<std::optional<std::size_t>> slots_;
+    std::vector<std::optional<std::size_t>> condition_slots_;
 };
 
 struct RefTotal {
@@ -120,7 +133,16 @@ public:
         ++rows_;
         for (std::size_t index = 0; index < totals_.size(); ++index) {
             const auto& expression = plan_.expressions()[index];
+            if (expression.condition) {
+                const auto& compared = projection_.condition(row, index);
+                if (std::holds_alternative<std::monostate>(compared) ||
+                    !compare_matches(expression.condition->compare,
+                                     std::get<std::int64_t>(compared), expression.condition->value)) {
+                    continue;
+                }
+            }
             if (expression.operation == Operation::count_all) {
+                ++totals_[index].count;
                 continue;
             }
             const auto& value = projection_.value(row, index);
@@ -138,9 +160,10 @@ public:
     [[nodiscard]] Value value(std::size_t index) const
     {
         const auto& total = totals_.at(index);
-        const auto operation = plan_.expressions().at(index).operation;
+        const auto& expression = plan_.expressions().at(index);
+        const auto operation = expression.operation;
         if (operation == Operation::count_all) {
-            return rows_;
+            return expression.condition ? total.count : rows_;
         }
         if (operation == Operation::count) {
             return total.count;

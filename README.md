@@ -2,6 +2,8 @@
 
 FoldQuarry is a Linux C++20 group-by engine with typed column batches, an open-addressed group table, and bounded fan-in external reduction. It groups nullable integer and byte-string keys, with composite keys and a global aggregate supported. The operator implements COUNT(*), COUNT(field), SUM(int) and AVG(int). Shared source measures use one partial state per field.
 
+Each output may also bind its own integer comparison condition by appending `:FIELD OP LITERAL` (OP is `=`, `!=`, `<`, `<=`, `>` or `>=`), where FIELD is any integer schema field. Conditional COUNT(*) writes only the condition, e.g. `pos=count:amount>0`. A partial state is shared only by outputs with the same value field and the same condition, so the same numeric column can be counted, summed and averaged under several different conditions at once. Every output keeps its own count and AVG denominator. A row contributes to every output whose condition matches. When the comparison column is NULL the condition does not match, so only the outputs bound to that condition are skipped; unconditional outputs and other conditions still see the row.
+
 ## Build and run
 
 The supported toolchain is Linux with GCC or Clang supporting signed 128-bit integers and CMake 3.20 or newer. The build uses the C++ standard library and POSIX file APIs.
@@ -20,6 +22,7 @@ Choose unused demo and benchmark directories. Release and sanitizer builds are i
 ./build/fq pack --input demo/fixture.tsv --output /tmp/input.fqbatch --batch-rows 3
 ./build/fq run --input /tmp/input.fqbatch --work /tmp/query --group region,bucket \
   --agg rows=count --agg valid=count:amount --agg total=sum:amount --agg mean=avg:amount \
+  --agg positive=count:amount>0 --agg gain=sum:amount>0 --agg gain_mean=avg:amount>0 \
   --budget 512 --partitions 5 --fan-in 3
 ./build/fq inspect --work /tmp/query
 ./build/fq export --work /tmp/query

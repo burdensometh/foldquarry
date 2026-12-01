@@ -277,6 +277,8 @@ void print_help(std::ostream& out)
         "  fq read-run --input FILE\n"
         "  fq export (--work DIR|--input FILE) [--from-cell TOKEN ...] [--limit N]\n\n"
         "Operations: count (all rows), count:FIELD, sum:FIELD, avg:FIELD.\n"
+        "Conditions: ALIAS=OP[:FIELD][:COND] and ALIAS=count:COND, where COND is\n"
+        "  integer_field(=|!=|<|<=|>|>=)literal, e.g. sum:amount:amount>0.\n"
         "run/resume accept --fault EVENT:N:error|exit for local deterministic checks.\n";
 }
 
