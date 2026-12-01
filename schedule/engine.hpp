@@ -44,6 +44,7 @@ struct Audit {
     std::uint64_t registered_runs = 0;
     std::uint64_t registered_rows = 0;
     std::uint64_t registered_bytes = 0;
+    std::uint64_t registered_merge_nodes = 0;
     std::uint64_t result_groups = 0;
     std::vector<std::string> unregistered;
 };

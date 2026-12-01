@@ -248,6 +248,19 @@ void inspect(Arguments args, std::ostream& output)
             << " groups=" << run.info.frames.records << " rows=" << run.info.rows
             << " digest=" << hex_digest(run.info.frames.digest) << '\n';
     }
+    for (const auto& node : catalogue.merge_nodes) {
+        output << "merge_node=" << node.output.file << " partition="
+            << node.output.info.domain.partition
+            << " groups=" << node.output.info.frames.records
+            << " digest=" << hex_digest(node.output.info.frames.digest) << " parents=";
+        for (std::size_t index = 0; index < node.parents.size(); ++index) {
+            if (index != 0) {
+                output << ',';
+            }
+            output << node.parents[index].file;
+        }
+        output << '\n';
+    }
 }
 
 void verify(Arguments args, std::ostream& output)
@@ -257,7 +270,9 @@ void verify(Arguments args, std::ostream& output)
     output << "phase=" << phase_name(detail.phase) << " revision=" << detail.revision
         << " input_rows=" << detail.input_rows << " input_batches=" << detail.input_batches
         << " registered_runs=" << detail.registered_runs << " registered_rows=" << detail.registered_rows
-        << " registered_bytes=" << detail.registered_bytes << " result_groups=" << detail.result_groups << '\n';
+        << " registered_bytes=" << detail.registered_bytes
+        << " registered_merge_nodes=" << detail.registered_merge_nodes
+        << " result_groups=" << detail.result_groups << '\n';
     for (const auto& name : detail.unregistered) {
         output << "unregistered=" << name << '\n';
     }

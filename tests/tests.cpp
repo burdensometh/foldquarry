@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -44,6 +45,22 @@ void rejects(Function function, std::string_view contains)
     if (!rejected) {
         throw std::runtime_error("expected rejection containing: " + std::string(contains));
     }
+}
+
+// Run a query that aborts at the given after-merge-write occurrence via a
+// returned injected error, leaving a durable but uncommitted interruption.
+void reject_at_merge_write(const fs::path& workspace, const fs::path& data, const Plan& query,
+                           const Settings& settings, std::uint64_t occurrence)
+{
+    rejects([&] {
+        static_cast<void>(start({workspace, data, query, settings},
+            [occurrence](const FaultContext& context) {
+                if (context.event == Event::after_merge_write &&
+                    context.occurrence == occurrence) {
+                    throw std::runtime_error("injected merge interruption");
+                }
+            }));
+    }, "injected merge interruption");
 }
 
 struct TempDir {
@@ -250,6 +267,144 @@ void spill_suite()
     }, "result average disagrees");
 }
 
+void same_merge_work(const MergeWork& left, const MergeWork& right)
+{
+    require(left.read_groups == right.read_groups &&
+            left.written_groups == right.written_groups &&
+            left.combined_groups == right.combined_groups &&
+            left.input_bytes == right.input_bytes &&
+            left.max_open_runs == right.max_open_runs, "merge work matches clean run");
+}
+
+// Multi-round external merge interrupted at different points must resume by
+// reusing committed merge nodes and redoing only unfinished work, reproducing
+// the exact clean-run result and metrics.
+void merge_resume_suite()
+{
+    TempDir temp;
+    const auto data = temp.path / "seed.fqbatch";
+    std::istringstream input("k:text\tbucket:int\tv:int\n"
+        "a\t30\t9223372036854775807\n"
+        "b\t-1\t\\N\n"
+        "a\t30\t9223372036854775807\n"
+        "\\N\t0\t\\N\n"
+        "c\t4\t0\n"
+        "a\t30\t\\N\n"
+        "b\t-1\t5\n"
+        "c\t4\t-9\n"
+        "a\t31\t2\n");
+    static_cast<void>(pack_tsv(input, data, 2));
+    const auto query = fixture_plan(fixture_schema());
+    const Settings settings{220, 4, 2, 2};
+
+    const auto clean = start({temp.path / "clean", data, query, settings});
+    require(clean.metrics.merge_tasks >= 3 && clean.metrics.passes >= 2,
+            "fixture forces several multi-round merge nodes");
+    const auto clean_export = exported(temp.path / "clean");
+    const auto clean_manifest = read_catalogue(temp.path / "clean");
+    require(clean_manifest.merge_nodes.size() + 1 == clean.metrics.merge_tasks,
+            "all spill merges are registered; terminal result merge is not");
+
+    // A merge file fully written but never committed must not count as done.
+    const auto uncommitted = temp.path / "uncommitted";
+    reject_at_merge_write(uncommitted, data, query, settings, 1);
+    {
+        const auto cat = read_catalogue(uncommitted);
+        require(cat.phase == Phase::reduce && cat.merge_nodes.empty(),
+                "written but uncommitted merge node is not registered");
+        require(resume(uncommitted).final == clean.final &&
+                exported(uncommitted) == clean_export,
+                "resume after first merge write reproduces clean result");
+        require(resume(uncommitted).final == clean.final, "repeated resume stays identical");
+    }
+
+    // After several commits, resume reuses the committed nodes byte-for-byte and
+    // rebuilds only work that had not been committed.
+    const auto partial = temp.path / "partial-merge";
+    reject_at_merge_write(partial, data, query, settings, 3);
+    {
+        const auto before = read_catalogue(partial);
+        require(before.merge_nodes.size() == 2, "two merge nodes committed before the fault");
+        std::map<std::string, FileIdentity> identities;
+        for (const auto& node : before.merge_nodes) {
+            identities.emplace(node.output.file, file_identity(partial / node.output.file));
+        }
+        const auto resumed = resume(partial);
+        require(resumed.final == clean.final && exported(partial) == clean_export,
+                "partial merge resume reproduces clean result");
+        const auto after = read_catalogue(partial);
+        require(after.metrics.merge_tasks == clean.metrics.merge_tasks &&
+                after.metrics.passes == clean.metrics.passes &&
+                after.metrics.rewrite_bytes == clean.metrics.rewrite_bytes,
+                "resumed merge counters match a clean run");
+        same_merge_work(after.metrics.merge, clean.metrics.merge);
+        require(after.merge_nodes.size() == clean_manifest.merge_nodes.size(),
+                "resume completes the full registered merge set");
+        for (const auto& node : after.merge_nodes) {
+            const auto found = identities.find(node.output.file);
+            if (found != identities.end()) {
+                require(file_identity(partial / node.output.file) == found->second,
+                        "reused merge node keeps its original bytes");
+            }
+        }
+        const auto evidence = audit(partial);
+        require(evidence.registered_merge_nodes == after.merge_nodes.size() &&
+                evidence.unregistered.empty(), "committed merge nodes verify with no stray files");
+    }
+
+    // A damaged committed node fails verification and is rebuilt, never silently
+    // reused, while the final result still matches the clean run.
+    const auto damaged = temp.path / "damaged-merge";
+    reject_at_merge_write(damaged, data, query, settings, 3);
+    {
+        const auto before = read_catalogue(damaged);
+        const auto victim = damaged / before.merge_nodes.front().output.file;
+        const auto original = file_identity(victim);
+        std::FILE* extra = std::fopen(victim.string().c_str(), "ab");
+        require(extra != nullptr, "open merge node for tampering");
+        static_cast<void>(std::fputc('X', extra));
+        std::fclose(extra);
+        require(file_identity(victim) != original, "tamper changed the node bytes");
+        rejects([&] { static_cast<void>(audit(damaged)); }, "v1 trailer");
+        require(resume(damaged).final == clean.final &&
+                exported(damaged) == clean_export,
+                "damaged node is rebuilt and the result stays correct");
+        const auto fixed = read_catalogue(damaged);
+        require(fixed.metrics.merge_tasks == clean.metrics.merge_tasks &&
+                fixed.metrics.passes == clean.metrics.passes,
+                "redo of a damaged node restores clean-run counters");
+        same_merge_work(fixed.metrics.merge, clean.metrics.merge);
+        static_cast<void>(audit(damaged));
+    }
+
+    // Two interruptions in one reduction can rebuild a node whose own parents
+    // were rebuilt. Downstream nodes registered against the old parent identity
+    // must be invalidated and redone rather than silently reused.
+    const auto chained = temp.path / "chained-merge";
+    reject_at_merge_write(chained, data, query, settings, 1);
+    {
+        // The first resume rebuilds the earliest node, then faults again before
+        // the rest of the reduction is committed.
+        rejects([&] {
+            static_cast<void>(resume(chained, [](const FaultContext& context) {
+                if (context.event == Event::after_merge_write &&
+                    context.occurrence == 2) {
+                    throw std::runtime_error("injected merge interruption");
+                }
+            }));
+        }, "injected merge interruption");
+        require(resume(chained).final == clean.final &&
+                exported(chained) == clean_export,
+                "chained rebuilds across two interruptions reproduce the result");
+        const auto done = read_catalogue(chained);
+        require(done.metrics.merge_tasks == clean.metrics.merge_tasks &&
+                done.metrics.passes == clean.metrics.passes,
+                "chained resume restores clean-run counters");
+        same_merge_work(done.metrics.merge, clean.metrics.merge);
+        static_cast<void>(audit(chained));
+    }
+}
+
 void lifecycle_suite()
 {
     TempDir temp;
@@ -396,7 +551,8 @@ int main(int argc, char** argv)
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"spill", spill_suite}, {"lifecycle", lifecycle_suite},
+            {"merge_resume", merge_resume_suite}, {"oracle", oracle_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }

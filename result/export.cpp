@@ -149,6 +149,7 @@ void print_status(const Catalogue& cat, std::ostream& out)
         << "oversize_groups=" << metrics.large_groups << '\n'
         << "flushes=" << metrics.flushes << '\n'
         << "source_runs=" << cat.runs.size() << '\n'
+        << "merge_nodes=" << cat.merge_nodes.size() << '\n'
         << "source_bytes=" << metrics.source_bytes << '\n'
         << "largest_source_groups=" << metrics.largest_source_groups << '\n'
         << "routing_peak_bytes=" << metrics.routing_peak << '\n'

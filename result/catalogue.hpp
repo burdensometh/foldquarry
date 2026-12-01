@@ -46,6 +46,17 @@ struct IngestPoint {
     friend bool operator==(const IngestPoint&, const IngestPoint&) = default;
 };
 
+// A committed external-merge node. The node is reusable on resume only while the
+// ordered parent references stay identical to the merge batch that produced the
+// output and the output file still matches the registered run identity.
+struct MergeNode {
+    RunRef output;
+    std::vector<RunRef> parents;
+    MergeWork work;
+    std::uint64_t estimated_bytes = 0;
+    friend bool operator==(const MergeNode&, const MergeNode&) = default;
+};
+
 struct Catalogue {
     Catalogue(Plan bound, Settings settings, FileIdentity input);
     Plan plan;
@@ -56,7 +67,11 @@ struct Catalogue {
     Metrics metrics;
     std::optional<IngestPoint> ingest_point;
     std::vector<RunRef> runs;
+    std::vector<MergeNode> merge_nodes;
     std::optional<FrameSummary> final;
+    // Transient: merge-node record count decoded from the header before the
+    // record stream is split into source runs and merge nodes.
+    std::uint32_t pending_merge_nodes = 0;
     void validate() const;
 };
 

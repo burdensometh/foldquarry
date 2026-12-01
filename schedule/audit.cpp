@@ -111,6 +111,18 @@ Audit audit(const fs::path& workspace)
         report.registered_runs = add_count(report.registered_runs, 1);
         known.insert(run.file);
     }
+    for (const auto& node : catalogue.merge_nodes) {
+        // Every committed merge node must still re-verify to its registered
+        // identity before the workspace can be considered consistent.
+        RunReader reader(workspace / node.output.file, &catalogue.plan, node.output.info);
+        while (reader.next()) {
+        }
+        if (reader.summary() != node.output.info) {
+            throw std::runtime_error("registered merge node does not match file: " + node.output.file);
+        }
+        known.insert(node.output.file);
+        report.registered_merge_nodes = add_count(report.registered_merge_nodes, 1);
+    }
     if (catalogue.final) {
         known.insert(std::string(result_name));
     }

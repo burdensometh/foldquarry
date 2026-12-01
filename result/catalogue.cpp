@@ -8,6 +8,14 @@
 
 namespace fq {
 namespace {
+std::uint32_t checked_u32(std::size_t value)
+{
+    if (value > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::runtime_error("registered count exceeds u32 range");
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
 void put_summary(Encoder& out, const FrameSummary& summary)
 {
     out.u64(summary.records);
@@ -116,6 +124,7 @@ std::string catalogue_header(const Catalogue& cat)
     if (cat.final) {
         put_summary(out, *cat.final);
     }
+    out.u32(checked_u32(cat.merge_nodes.size()));
     return out.bytes();
 }
 
@@ -137,6 +146,7 @@ Catalogue catalogue_from(std::string_view bytes)
     if (valid) {
         cat.final = get_summary(in);
     }
+    cat.pending_merge_nodes = in.u32();
     in.end();
     return cat;
 }
@@ -163,6 +173,73 @@ RunRef run_from(std::string_view bytes)
     const auto largest = in.u64();
     in.end();
     return {std::move(name), {domain, summary, rows, largest}};
+}
+
+void put_work(Encoder& out, const MergeWork& work)
+{
+    out.u64(work.read_groups);
+    out.u64(work.written_groups);
+    out.u64(work.combined_groups);
+    out.u64(work.input_bytes);
+    out.u64(work.max_open_runs);
+}
+
+MergeWork get_work(Decoder& in)
+{
+    MergeWork work;
+    work.read_groups = in.u64();
+    work.written_groups = in.u64();
+    work.combined_groups = in.u64();
+    work.input_bytes = in.u64();
+    work.max_open_runs = in.u64();
+    return work;
+}
+
+std::string node_record(const MergeNode& node)
+{
+    Encoder out;
+    out.text(node.output.file);
+    out.u32(node.output.info.domain.partition);
+    out.u32(node.output.info.domain.partitions);
+    put_summary(out, node.output.info.frames);
+    out.u64(node.output.info.rows);
+    out.u64(node.output.info.largest_record);
+    out.u32(checked_u32(node.parents.size()));
+    for (const auto& parent : node.parents) {
+        out.text(parent.file);
+        out.u32(parent.info.domain.partition);
+        out.u32(parent.info.domain.partitions);
+        put_summary(out, parent.info.frames);
+        out.u64(parent.info.rows);
+        out.u64(parent.info.largest_record);
+    }
+    put_work(out, node.work);
+    out.u64(node.estimated_bytes);
+    return out.bytes();
+}
+
+MergeNode node_from(std::string_view bytes)
+{
+    Decoder in(bytes);
+    std::string output(in.text(120));
+    const RunDomain output_domain{in.u32(), in.u32()};
+    const RunInfo output_info{output_domain, get_summary(in), in.u64(), in.u64()};
+    const auto parent_count = in.u32();
+    if (parent_count < 2 || parent_count > 64) {
+        throw std::runtime_error("merge node fan-in is outside the supported range");
+    }
+    std::vector<RunRef> parents;
+    parents.reserve(parent_count);
+    for (std::uint32_t index = 0; index < parent_count; ++index) {
+        std::string name(in.text(120));
+        const RunDomain domain{in.u32(), in.u32()};
+        const RunInfo info{domain, get_summary(in), in.u64(), in.u64()};
+        parents.push_back({std::move(name), info});
+    }
+    auto work = get_work(in);
+    const auto estimated = in.u64();
+    in.end();
+    return {{std::move(output), output_info}, std::move(parents), work, estimated};
 }
 
 void validate_runs(const Catalogue& cat)
@@ -204,7 +281,73 @@ void validate_runs(const Catalogue& cat)
     }
 }
 
-void validate_execution_metrics(const Catalogue& catalogue)
+struct MergeTotals {
+    std::uint64_t tasks = 0;
+    std::uint64_t rewrite_bytes = 0;
+    std::uint64_t peak_estimate = 0;
+    std::uint64_t wide_tasks = 0;
+    std::uint64_t max_open_runs = 0;
+    MergeWork work;
+};
+
+void validate_merge_nodes(const Catalogue& catalogue, MergeTotals& totals)
+{
+    std::unordered_map<std::string_view, const RunRef*> available;
+    available.reserve(catalogue.runs.size() + catalogue.merge_nodes.size());
+    for (const auto& run : catalogue.runs) {
+        if (!available.emplace(run.file, &run).second) {
+            throw std::runtime_error("duplicate registered run name: " + run.file);
+        }
+    }
+
+    std::unordered_set<std::string_view> node_names;
+    for (const auto& node : catalogue.merge_nodes) {
+        const auto& output = node.output;
+        if (!artifact_name(output.file) || !node_names.insert(output.file).second ||
+            available.contains(output.file)) {
+            throw std::runtime_error("invalid or duplicate merge node output: " + output.file);
+        }
+        if (node.parents.size() < 2 || node.parents.size() > 64 ||
+            output.info.domain.partitions != catalogue.settings.partitions ||
+            output.info.rows == 0 || output.info.frames.records == 0 ||
+            output.info.frames.records > output.info.rows ||
+            output.info.frames.bytes == 0 || output.info.largest_record == 0 ||
+            output.info.largest_record > max_record_bytes ||
+            output.info.largest_record >= output.info.frames.bytes ||
+            node.work.max_open_runs != node.parents.size() ||
+            node.work.max_open_runs > catalogue.settings.fan_in ||
+            node.work.read_groups != add_count(node.work.written_groups, node.work.combined_groups)) {
+            throw std::runtime_error("invalid registered merge node: " + output.file);
+        }
+        std::uint64_t parent_bytes = 0;
+        const bool global = output.info.domain.partition == no_partition;
+        for (const auto& parent : node.parents) {
+            const auto found = available.find(parent.file);
+            if (found == available.end() || *found->second != parent) {
+                throw std::runtime_error("merge node parent is not a registered run: " + parent.file);
+            }
+            if (parent.info.domain != output.info.domain &&
+                !(global && parent.info.domain.partitions == output.info.domain.partitions)) {
+                throw std::runtime_error("merge node spans incompatible partition domains: " + output.file);
+            }
+            parent_bytes = add_count(parent_bytes, parent.info.frames.bytes);
+        }
+        if (node.work.input_bytes != parent_bytes) {
+            throw std::runtime_error("merge node input accounting disagrees with its parents: " + output.file);
+        }
+        available.emplace(output.file, &output);
+        totals.tasks = add_count(totals.tasks, 1);
+        totals.rewrite_bytes = add_count(totals.rewrite_bytes, output.info.frames.bytes);
+        totals.peak_estimate = std::max(totals.peak_estimate, node.estimated_bytes);
+        if (node.estimated_bytes > catalogue.settings.budget) {
+            totals.wide_tasks = add_count(totals.wide_tasks, 1);
+        }
+        totals.max_open_runs = std::max(totals.max_open_runs, node.work.max_open_runs);
+        accumulate_merge(totals.work, node.work);
+    }
+}
+
+void validate_execution_metrics(const Catalogue& catalogue, const MergeTotals& committed)
 {
     const auto& metrics = catalogue.metrics;
     const auto& merge = metrics.merge;
@@ -217,17 +360,44 @@ void validate_execution_metrics(const Catalogue& catalogue)
     if (merge.read_groups != add_count(merge.written_groups, merge.combined_groups)) {
         throw std::runtime_error("merge read/write accounting is inconsistent");
     }
+    // Only spill-producing merges are registered nodes. The terminal merge that
+    // publishes the final result is one additional task whose work is counted in
+    // the metrics but has no spill artifact. Before publication no such extra
+    // work may exist, so the metrics must equal the committed node totals.
+    const bool terminal_done = catalogue.final.has_value() && !catalogue.runs.empty();
+    if (metrics.merge_tasks != add_count(committed.tasks, terminal_done ? 1 : 0) ||
+        metrics.rewrite_bytes != committed.rewrite_bytes ||
+        metrics.merge_peak_estimate < committed.peak_estimate ||
+        metrics.wide_merge_tasks < committed.wide_tasks ||
+        metrics.merge.max_open_runs != committed.max_open_runs ||
+        merge.input_bytes < committed.work.input_bytes ||
+        merge.read_groups < committed.work.read_groups ||
+        merge.written_groups < committed.work.written_groups ||
+        merge.combined_groups < committed.work.combined_groups) {
+        throw std::runtime_error("merge metrics do not match registered merge nodes");
+    }
+    // The terminal merge is the one unregistered task; its budget charge and work
+    // can only add to the committed-node totals captured before publication.
+    if (terminal_done &&
+        (metrics.merge_peak_estimate < committed.peak_estimate ||
+         metrics.wide_merge_tasks > add_count(committed.wide_tasks, 1))) {
+        throw std::runtime_error("terminal merge budget accounting is inconsistent");
+    }
+    if (!terminal_done &&
+        (metrics.merge_peak_estimate != committed.peak_estimate ||
+         metrics.wide_merge_tasks != committed.wide_tasks ||
+         merge.input_bytes != committed.work.input_bytes ||
+         merge.read_groups != committed.work.read_groups ||
+         merge.written_groups != committed.work.written_groups ||
+         merge.combined_groups != committed.work.combined_groups)) {
+        throw std::runtime_error("uncommitted merge work exceeds registered merge nodes");
+    }
     if (metrics.passes > metrics.merge_tasks || metrics.wide_merge_tasks > metrics.merge_tasks) {
         throw std::runtime_error("merge passes and resource exceptions exceed total tasks");
     }
-    if ((metrics.merge_tasks > 0) != (merge.max_open_runs > 0) ||
-        (merge.max_open_runs > 0) != (metrics.merge_peak_estimate > 0)) {
+    if ((committed.tasks > 0) != (committed.max_open_runs > 0) ||
+        (committed.max_open_runs > 0) != (committed.peak_estimate > 0)) {
         throw std::runtime_error("merge tasks and open-run accounting disagree");
-    }
-    const bool completed_external = catalogue.final && !catalogue.runs.empty();
-    if (completed_external != (metrics.merge_tasks > 0) ||
-        (!completed_external && (metrics.rewrite_bytes != 0 || merge.input_bytes != 0))) {
-        throw std::runtime_error("unexpected merge work for current publication phase");
     }
     if (catalogue.final) {
         const auto records = catalogue.final->records;
@@ -236,7 +406,8 @@ void validate_execution_metrics(const Catalogue& catalogue)
             (catalogue.plan.keys().fields().empty() && records != 1)) {
             throw std::runtime_error("published group count inconsistent with input and query");
         }
-        if (completed_external && (merge.written_groups < records || merge.input_bytes < metrics.source_bytes)) {
+        if (!catalogue.runs.empty() &&
+            (merge.written_groups < records || merge.input_bytes < metrics.source_bytes)) {
             throw std::runtime_error("terminal result exceeds recorded external work");
         }
     }
@@ -285,6 +456,7 @@ void Catalogue::validate() const
     if (revision == 0 || input.bytes == 0 || (phase == Phase::complete) != final.has_value() ||
         (phase != Phase::complete && metrics.input_rows > 0 && runs.empty()) ||
         (phase == Phase::reduce && runs.empty()) ||
+        (phase == Phase::ingest && !merge_nodes.empty()) ||
         (final && (final->bytes == 0 || (final->records > metrics.input_rows &&
             !(metrics.input_rows == 0 && final->records == 1 && plan.keys().fields().empty())))) ||
         metrics.merge.max_open_runs > settings.fan_in || metrics.wide_merge_tasks > metrics.merge_tasks) {
@@ -304,7 +476,9 @@ void Catalogue::validate() const
         }
     }
     validate_runs(*this);
-    validate_execution_metrics(*this);
+    MergeTotals totals;
+    validate_merge_nodes(*this, totals);
+    validate_execution_metrics(*this, totals);
 }
 
 void write_catalogue(const fs::path& workspace, const Catalogue& catalogue)
@@ -314,6 +488,9 @@ void write_catalogue(const fs::path& workspace, const Catalogue& catalogue)
     for (const auto& run : catalogue.runs) {
         writer.append(run_record(run));
     }
+    for (const auto& node : catalogue.merge_nodes) {
+        writer.append(node_record(node));
+    }
     static_cast<void>(writer.publish());
 }
 
@@ -321,8 +498,23 @@ Catalogue read_catalogue(const fs::path& workspace)
 {
     FrameReader reader(workspace / catalogue_name, catalogue_magic);
     auto value = catalogue_from(reader.header());
+    const auto node_count = value.pending_merge_nodes;
+    value.pending_merge_nodes = 0;
+    std::vector<std::string> records;
     while (const auto bytes = reader.next()) {
-        value.runs.push_back(run_from(*bytes));
+        records.push_back(*bytes);
+    }
+    if (records.size() < node_count) {
+        throw std::runtime_error("manifest is missing registered merge node records");
+    }
+    const auto run_count = records.size() - node_count;
+    value.runs.reserve(run_count);
+    for (std::size_t index = 0; index < run_count; ++index) {
+        value.runs.push_back(run_from(records[index]));
+    }
+    value.merge_nodes.reserve(node_count);
+    for (std::uint32_t index = 0; index < node_count; ++index) {
+        value.merge_nodes.push_back(node_from(records[run_count + index]));
     }
     value.validate();
     return value;
