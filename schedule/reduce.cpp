@@ -1,4 +1,5 @@
 #include "schedule/internal.hpp"
+#include "aggregate/rollup.hpp"
 #include "schedule/merge_budget.hpp"
 
 #include <algorithm>
@@ -88,6 +89,24 @@ void direct_result(Execution& execution, std::span<const PartialRow> rows)
     auto& cat = execution.catalogue;
     ResultWriter writer(execution.workspace / result_name, cat.plan);
     std::uint64_t total = 0;
+    if (cat.plan.rollup()) {
+        RollupEmitter emitter(cat.plan);
+        for (const auto& row : rows) {
+            emitter.add(row);
+        }
+        std::uint64_t grand_total = 0;
+        emitter.finish([&](std::size_t level, const PartialRow& row) {
+            if (level == 0) {
+                grand_total = row.partial.rows;
+            }
+            writer.append(level, row);
+        });
+        if (grand_total != cat.metrics.input_rows) {
+            throw std::logic_error("rollup grand total differs from input");
+        }
+        execution.publish(writer.finish());
+        return;
+    }
     for (const auto& row : rows) {
         total = add_count(total, row.partial.rows);
         writer.append(row);
@@ -107,18 +126,70 @@ void reduce(Execution& execution)
     Reducer reducer(execution);
     const auto roots = reducer.collapse_partitions();
     ResultWriter writer(execution.workspace / result_name, cat.plan);
-    std::uint64_t total = 0;
-    const auto work = merge_runs(execution.workspace, cat.plan, roots, [&](const PartialRow& row) {
-        writer.append(row);
-        total = add_count(total, row.partial.rows);
-    });
-    if (total != cat.metrics.input_rows) {
-        throw std::runtime_error("merged row total differs from committed ingest frontier");
+
+    if (!cat.plan.rollup()) {
+        std::uint64_t total = 0;
+        const auto work = merge_runs(execution.workspace, cat.plan, roots, [&](const PartialRow& row) {
+            writer.append(row);
+            total = add_count(total, row.partial.rows);
+        });
+        if (total != cat.metrics.input_rows) {
+            throw std::runtime_error("merged row total differs from committed ingest frontier");
+        }
+        cat.metrics.passes = add_count(cat.metrics.passes, 1);
+        cat.metrics.merge_tasks = add_count(cat.metrics.merge_tasks, 1);
+        reducer.charge_terminal(roots);
+        accumulate_merge(cat.metrics.merge, work);
+        execution.publish(writer.finish());
+        return;
     }
-    cat.metrics.passes = add_count(cat.metrics.passes, 1);
-    cat.metrics.merge_tasks = add_count(cat.metrics.merge_tasks, 1);
-    reducer.charge_terminal(roots);
-    accumulate_merge(cat.metrics.merge, work);
+
+    const auto width = cat.plan.keys().fields().size();
+    std::uint64_t grand_total = 0;
+    for (std::size_t level = 0; level <= width; ++level) {
+        std::optional<Partial> accumulator;
+        std::optional<Key> current_prefix;
+        const auto work = merge_runs(execution.workspace, cat.plan, roots, [&](const PartialRow& row) {
+            auto prefix = level == width ? row.key
+                : Key{row.key.bytes.substr(0, cat.plan.keys().prefix_length(row.key, level))};
+            if (!current_prefix) {
+                current_prefix = std::move(prefix);
+                accumulator = Partial(cat.plan);
+            } else if (*current_prefix != prefix) {
+                writer.append(level, PartialRow{std::move(*current_prefix),
+                                                std::move(*accumulator)});
+                current_prefix = std::move(prefix);
+                accumulator = Partial(cat.plan);
+            }
+            merge_partial(*accumulator, row.partial, cat.plan);
+        });
+        if (current_prefix) {
+            const PartialRow emitted{std::move(*current_prefix), std::move(*accumulator)};
+            if (level == 0) {
+                grand_total = emitted.partial.rows;
+            }
+            writer.append(level, emitted);
+        } else if (level == 0) {
+            // Empty input: the only row is the level-zero grand total.
+            Partial empty(cat.plan);
+            writer.append(0, PartialRow{Key{}, std::move(empty)});
+        }
+        // Detail (full-width) level behaves like a normal terminal merge. Coarser levels
+        // re-read the same sealed detail groups; book those as hierarchy rereads so the
+        // primary read/write/combined invariant keeps describing physical input reduction.
+        if (level == width) {
+            cat.metrics.passes = add_count(cat.metrics.passes, 1);
+            cat.metrics.merge_tasks = add_count(cat.metrics.merge_tasks, 1);
+            reducer.charge_terminal(roots);
+            accumulate_merge(cat.metrics.merge, work);
+        } else {
+            cat.metrics.merge.rollup_rereads =
+                add_count(cat.metrics.merge.rollup_rereads, work.read_groups);
+        }
+    }
+    if (grand_total != cat.metrics.input_rows) {
+        throw std::runtime_error("rollup grand total differs from committed ingest frontier");
+    }
     execution.publish(writer.finish());
 }
 }

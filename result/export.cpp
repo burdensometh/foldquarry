@@ -6,6 +6,9 @@
 
 namespace fq {
 namespace {
+constexpr std::string_view level_column = "__level";
+constexpr std::string_view omitted_cell = "*";
+
 void print_key_header(const Plan& plan, std::ostream& out, bool& first)
 {
     for (const auto field : plan.keys().fields()) {
@@ -15,11 +18,31 @@ void print_key_header(const Plan& plan, std::ostream& out, bool& first)
         first = false;
         out << plan.schema().at(field).name;
     }
+    if (plan.rollup()) {
+        if (!first) {
+            out << '\t';
+        }
+        first = false;
+        out << level_column;
+    }
 }
 
-void print_key_cells(const Plan& plan, const Key& key, std::ostream& out)
+void print_key_cells(const Plan& plan, const ResultRow& row, std::ostream& out)
 {
-    for (const auto& cell : plan.keys().decode(key)) {
+    if (plan.rollup()) {
+        // Truncated subtotal keys decode to exactly `level` cells; remaining columns
+        // were omitted by the hierarchy rather than observed as NULL.
+        const auto cells = plan.keys().decode_level(row.key, row.level);
+        for (const auto& cell : cells) {
+            out << cell_text(cell) << '\t';
+        }
+        for (std::size_t index = row.level; index < plan.keys().fields().size(); ++index) {
+            out << omitted_cell << '\t';
+        }
+        out << row.level << '\t';
+        return;
+    }
+    for (const auto& cell : plan.keys().decode(row.key)) {
         out << cell_text(cell) << '\t';
     }
 }
@@ -49,6 +72,9 @@ ExportStats export_result(const fs::path& file, std::ostream& out, const ResultR
         throw std::runtime_error("result plan does not match published catalogue");
     }
     const auto lower = lower_bound(plan, range);
+    if (lower && plan.rollup()) {
+        throw std::invalid_argument("range bounds are not supported for rollup results");
+    }
     bool first = true;
     print_key_header(plan, out, first);
     for (const auto& output : plan.outputs()) {
@@ -65,7 +91,7 @@ ExportStats export_result(const fs::path& file, std::ostream& out, const ResultR
         if (stats.emitted == range.limit || (lower && row->key < *lower)) {
             continue;
         }
-        print_key_cells(plan, row->key, out);
+        print_key_cells(plan, *row, out);
         for (std::size_t index = 0; index < row->values.size(); ++index) {
             if (index != 0) {
                 out << '\t';
@@ -113,7 +139,9 @@ RunInfo export_run(const fs::path& file, std::ostream& out)
     }
     out << '\n';
     while (const auto row = reader.next()) {
-        print_key_cells(plan, row->key, out);
+        for (const auto& cell : plan.keys().decode(row->key)) {
+            out << cell_text(cell) << '\t';
+        }
         out << row->partial.rows;
         for (std::size_t index = 0; index < row->partial.measures.size(); ++index) {
             const auto& measure = row->partial.measures[index];
@@ -160,6 +188,7 @@ void print_status(const Catalogue& cat, std::ostream& out)
         << "merge_read_groups=" << metrics.merge.read_groups << '\n'
         << "merge_written_groups=" << metrics.merge.written_groups << '\n'
         << "merge_combined_groups=" << metrics.merge.combined_groups << '\n'
+        << "merge_rollup_rereads=" << metrics.merge.rollup_rereads << '\n'
         << "merge_input_bytes=" << metrics.merge.input_bytes << '\n'
         << "merge_max_open_runs=" << metrics.merge.max_open_runs << '\n';
     if (cat.final) {

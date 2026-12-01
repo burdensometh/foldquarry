@@ -231,12 +231,21 @@ void validate_execution_metrics(const Catalogue& catalogue)
     }
     if (catalogue.final) {
         const auto records = catalogue.final->records;
-        const bool group_required = metrics.input_rows > 0 || catalogue.plan.keys().fields().empty();
-        if ((records > 0) != group_required ||
-            (catalogue.plan.keys().fields().empty() && records != 1)) {
+        const bool rollup = catalogue.plan.rollup();
+        const bool group_required = metrics.input_rows > 0 || catalogue.plan.keys().fields().empty() || rollup;
+        if ((records > 0) != group_required) {
             throw std::runtime_error("published group count inconsistent with input and query");
         }
-        if (completed_external && (merge.written_groups < records || merge.input_bytes < metrics.source_bytes)) {
+        if (catalogue.plan.keys().fields().empty() && records != 1) {
+            throw std::runtime_error("published group count inconsistent with input and query");
+        }
+        if (rollup && records < 1) {
+            throw std::runtime_error("rollup result must contain a grand total row");
+        }
+        if (completed_external && (merge.input_bytes < metrics.source_bytes)) {
+            throw std::runtime_error("terminal result exceeds recorded external work");
+        }
+        if (completed_external && !rollup && merge.written_groups < records) {
             throw std::runtime_error("terminal result exceeds recorded external work");
         }
     }
@@ -282,11 +291,14 @@ Catalogue::Catalogue(Plan bound, Settings config, FileIdentity source)
 void Catalogue::validate() const
 {
     static_cast<void>(phase_name(phase));
+    const bool rollup_plan = plan.rollup();
     if (revision == 0 || input.bytes == 0 || (phase == Phase::complete) != final.has_value() ||
         (phase != Phase::complete && metrics.input_rows > 0 && runs.empty()) ||
         (phase == Phase::reduce && runs.empty()) ||
-        (final && (final->bytes == 0 || (final->records > metrics.input_rows &&
-            !(metrics.input_rows == 0 && final->records == 1 && plan.keys().fields().empty())))) ||
+        (final && (final->bytes == 0 ||
+            (!rollup_plan && final->records > metrics.input_rows &&
+             !(metrics.input_rows == 0 && final->records == 1 &&
+               plan.keys().fields().empty())))) ||
         metrics.merge.max_open_runs > settings.fan_in || metrics.wide_merge_tasks > metrics.merge_tasks) {
         throw std::runtime_error("invalid workspace phase or registered frontier");
     }

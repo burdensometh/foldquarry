@@ -124,6 +124,11 @@ void Decoder::end() const
     }
 }
 
+bool Decoder::eof() const noexcept
+{
+    return remaining_.empty();
+}
+
 Digest::Digest(std::uint64_t state) noexcept : state_(state)
 {
 }

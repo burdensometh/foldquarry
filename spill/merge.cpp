@@ -80,6 +80,7 @@ void accumulate_merge(MergeWork& destination, const MergeWork& work)
     destination.read_groups = add_count(destination.read_groups, work.read_groups);
     destination.written_groups = add_count(destination.written_groups, work.written_groups);
     destination.combined_groups = add_count(destination.combined_groups, work.combined_groups);
+    destination.rollup_rereads = add_count(destination.rollup_rereads, work.rollup_rereads);
     destination.input_bytes = add_count(destination.input_bytes, work.input_bytes);
     destination.max_open_runs = std::max(destination.max_open_runs, work.max_open_runs);
 }

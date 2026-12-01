@@ -43,7 +43,8 @@ Expression parse_expression(const Schema& schema, std::string_view spec)
     throw std::invalid_argument("unknown aggregate operation: " + std::string(op));
 }
 
-std::string describe(const Schema& schema, const KeyLayout& keys, std::span<const Expression> expressions)
+std::string describe(const Schema& schema, const KeyLayout& keys, std::span<const Expression> expressions,
+                     bool rollup)
 {
     Encoder out;
     put_schema(out, schema);
@@ -57,6 +58,8 @@ std::string describe(const Schema& schema, const KeyLayout& keys, std::span<cons
         out.u8(static_cast<std::uint8_t>(expression.operation));
         out.u32(expression.field ? static_cast<std::uint32_t>(*expression.field) : no_field);
     }
+    // Trailing rollup marker; older descriptors simply end here and decode as non-rollup.
+    out.u8(rollup ? 1U : 0U);
     return out.bytes();
 }
 }
@@ -72,12 +75,15 @@ std::string_view operation_name(Operation op)
     throw std::invalid_argument("unknown aggregate operation");
 }
 
-Plan::Plan(Schema schema, std::vector<std::size_t> groups, std::vector<Expression> expressions)
+Plan::Plan(Schema schema, std::vector<std::size_t> groups, std::vector<Expression> expressions, bool rollup)
     : schema_(std::move(schema)), keys_(schema_, std::move(groups)),
-      expressions_(std::move(expressions))
+      expressions_(std::move(expressions)), rollup_(rollup)
 {
     if (expressions_.empty() || expressions_.size() > max_expressions) {
         throw std::invalid_argument("query must have between 1 and 128 aggregate expressions");
+    }
+    if (rollup_ && keys_.fields().empty()) {
+        throw std::invalid_argument("rollup requires at least one group field");
     }
     std::unordered_set<std::string> names;
     for (const auto field : keys_.fields()) {
@@ -113,10 +119,11 @@ Plan::Plan(Schema schema, std::vector<std::size_t> groups, std::vector<Expressio
         }
         outputs_.push_back({expression.name, expression.operation, slot});
     }
-    descriptor_ = describe(schema_, keys_, expressions_);
+    descriptor_ = describe(schema_, keys_, expressions_, rollup_);
 }
 
-Plan Plan::bind(Schema schema, std::span<const std::string> groups, std::span<const std::string> expressions)
+Plan Plan::bind(Schema schema, std::span<const std::string> groups,
+                std::span<const std::string> expressions, bool rollup)
 {
     std::vector<std::size_t> columns;
     columns.reserve(groups.size());
@@ -128,7 +135,7 @@ Plan Plan::bind(Schema schema, std::span<const std::string> groups, std::span<co
     for (const auto& expression : expressions) {
         bound.push_back(parse_expression(schema, expression));
     }
-    return Plan(std::move(schema), std::move(columns), std::move(bound));
+    return Plan(std::move(schema), std::move(columns), std::move(bound), rollup);
 }
 
 Plan Plan::decode(std::string_view bytes)
@@ -160,8 +167,16 @@ Plan Plan::decode(std::string_view bytes)
         }
         expressions.push_back({std::string(name), operation, binding});
     }
+    bool rollup = false;
+    if (!in.eof()) {
+        const auto marker = in.u8();
+        if (marker > 1) {
+            throw std::runtime_error("malformed rollup marker");
+        }
+        rollup = marker == 1;
+    }
     in.end();
-    return Plan(std::move(schema), std::move(columns), std::move(expressions));
+    return Plan(std::move(schema), std::move(columns), std::move(expressions), rollup);
 }
 
 const Schema& Plan::schema() const noexcept
@@ -187,6 +202,11 @@ const std::vector<MeasureLayout>& Plan::measures() const noexcept
 const std::vector<Expression>& Plan::expressions() const noexcept
 {
     return expressions_;
+}
+
+bool Plan::rollup() const noexcept
+{
+    return rollup_;
 }
 
 const std::string& Plan::descriptor() const noexcept

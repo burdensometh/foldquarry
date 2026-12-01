@@ -1,7 +1,9 @@
 #include "aggregate/table.hpp"
+#include "aggregate/rollup.hpp"
 #include "column/archive.hpp"
 #include "column/text.hpp"
 #include "keys/project.hpp"
+#include "result/reconcile.hpp"
 #include "schedule/engine.hpp"
 
 #include <algorithm>
@@ -74,6 +76,14 @@ Plan fixture_plan(const Schema& schema)
     const std::array expressions{std::string("rows=count"), std::string("valid=count:v"),
         std::string("s=sum:v"), std::string("a=avg:v")};
     return Plan::bind(schema, groups, expressions);
+}
+
+Plan rollup_plan(const Schema& schema)
+{
+    const std::array groups{std::string("k"), std::string("bucket")};
+    const std::array expressions{std::string("rows=count"), std::string("valid=count:v"),
+        std::string("s=sum:v"), std::string("a=avg:v")};
+    return Plan::bind(schema, groups, expressions, true);
 }
 
 std::string exported(const fs::path& dir)
@@ -309,6 +319,53 @@ void lifecycle_suite()
     rejects([&] { static_cast<void>(resume(slow)); }, "acquire workspace lock");
 }
 
+void rollup_lifecycle_suite()
+{
+    TempDir temp;
+    const auto data = temp.path / "rollup.fqbatch";
+    std::istringstream input("k:text\tbucket:int\tv:int\n"
+        "a\t30\t9223372036854775807\n"
+        "b\t-1\t\\N\n"
+        "a\t30\t9223372036854775807\n"
+        "\\N\t0\t\\N\n"
+        "c\t4\t0\n"
+        "a\t30\t\\N\n"
+        "b\t-1\t3\n");
+    static_cast<void>(pack_tsv(input, data, 3));
+    const auto plan = rollup_plan(fixture_schema());
+
+    const auto memory = start({temp.path / "memory", data, plan, {8192, 4, 2, 3}});
+    const auto external = start({temp.path / "external", data, plan, {250, 4, 2, 3}});
+    require(memory.final == external.final, "rollup memory and external results identical");
+    require(memory.final->records == 9, "1 total + 4 k prefixes + 4 detail groups");
+
+    const auto text = exported(temp.path / "external");
+    std::istringstream in(text);
+    std::string line;
+    std::getline(in, line);
+    require(line == "k\tbucket\t__level\trows\tvalid\ts\ta", "rollup TSV header carries level column");
+    std::getline(in, line);
+    require(line.starts_with("*\t*\t0\t7\t"), "grand total row marks omitted keys distinctly");
+    require(text.find("\\N\t*\t1\t") != std::string::npos, "NULL first key differs from omitted second key");
+    require(text.find("\\N\t0\t2\t") != std::string::npos, "detail NULL key preserved at full level");
+
+    // Reconcile independently recomputes every hierarchy level from the sealed input.
+    const auto report = reconcile(temp.path / "external");
+    require(report.groups == memory.final->records, "reconcile covers all rollup rows");
+
+    // Empty input returns only the level-zero grand total, on both execution paths.
+    const auto empty_source = temp.path / "empty.fqbatch";
+    std::istringstream header_only("k:text\tbucket:int\tv:int\n");
+    static_cast<void>(pack_tsv(header_only, empty_source, 2));
+    const auto empty_mem = temp.path / "empty-mem";
+    const auto empty_ext = temp.path / "empty-ext";
+    static_cast<void>(start({empty_mem, empty_source, plan, {1, 1, 2, 2}}));
+    static_cast<void>(start({empty_ext, empty_source, plan, {1, 1, 2, 2}}));
+    const std::string expected_empty = "k\tbucket\t__level\trows\tvalid\ts\ta\n*\t*\t0\t0\t0\t\\N\t\\N\n";
+    require(exported(empty_mem) == expected_empty && exported(empty_ext) == expected_empty,
+            "empty rollup relation returns only the grand total");
+}
+
 std::string decimal(Wide value)
 {
     if (value == 0) {
@@ -389,6 +446,95 @@ void oracle_suite()
         require(expected.str() == exported(workspace), "independent ordered oracle");
     }
 }
+
+void rollup_suite()
+{
+    // Plan descriptor round trips the rollup flag; a default plan stays non-rollup.
+    const auto schema = fixture_schema();
+    const auto plain = fixture_plan(schema);
+    const auto rolled = rollup_plan(schema);
+    require(!plain.rollup() && rolled.rollup(), "rollup flag binding");
+    require(Plan::decode(rolled.descriptor()).rollup(), "rollup flag survives descriptor");
+    require(!Plan::decode(plain.descriptor()).rollup(), "plain descriptor decodes non-rollup");
+    rejects([&] {
+        const std::array expr{std::string("n=count")};
+        static_cast<void>(Plan::bind(schema, {}, expr, true));
+    }, "rollup requires at least one group field");
+
+    // Build ordered full-width detail groups, then derive the hierarchy with the emitter.
+    Batch batch(schema);
+    const std::vector<std::array<Cell, 3>> rows{
+        {std::monostate{}, std::int64_t(1), std::int64_t(2)},
+        {std::string("a"), std::int64_t(0), std::int64_t(4)},
+        {std::string("a"), std::int64_t(0), std::int64_t(8)},
+        {std::string("a"), std::int64_t(9), std::int64_t(1)},
+        {std::string("b"), std::int64_t(3), std::monostate{}}
+    };
+    for (const auto& row : rows) {
+        batch.append(row);
+    }
+    const BatchMeasures measures(rolled, batch);
+    const auto encoded = KeyProjection(rolled.keys(), batch).encode(0, batch.size());
+    std::map<std::string, PartialRow> detail;
+    for (std::size_t row = 0; row < encoded.size(); ++row) {
+        auto [it, inserted] = detail.emplace(encoded[row].bytes, PartialRow{encoded[row], Partial(rolled)});
+        measures.add(it->second.partial, row);
+        static_cast<void>(inserted);
+    }
+    std::vector<PartialRow> ordered;
+    for (auto& [bytes, group] : detail) {
+        static_cast<void>(bytes);
+        ordered.push_back(std::move(group));
+    }
+
+    struct Got {
+        std::size_t level;
+        std::vector<Cell> key;
+        std::uint64_t rows;
+        Wide sum;
+    };
+    std::vector<Got> got;
+    RollupEmitter emitter(rolled);
+    for (const auto& group : ordered) {
+        emitter.add(group);
+    }
+    emitter.finish([&](std::size_t level, const PartialRow& row) {
+        const auto values = finalize(rolled, row.partial);
+        got.push_back({level, rolled.keys().decode_level(row.key, level),
+                       row.partial.rows,
+                       std::holds_alternative<Wide>(values[2]) ? std::get<Wide>(values[2]) : Wide{0}});
+    });
+
+    // Level order must be non-decreasing and keys canonical within each level.
+    require(got.front().level == 0 && got.front().rows == 5, "grand total counts every detail row once");
+    require(got.front().sum == 15, "grand total sum");
+    std::size_t expected_rows = 1 /* total */ + 3 /* k prefixes: NULL,a,b */ + 4 /* detail */;
+    require(got.size() == expected_rows, "hierarchy row count");
+    for (std::size_t index = 1; index < got.size(); ++index) {
+        require(got[index - 1].level <= got[index].level, "levels emitted coarse to fine");
+    }
+    // NULL detail cell survives at level 2 while omitted subtotal columns stay truncated.
+    const auto null_detail = std::ranges::find_if(got, [](const Got& g) {
+        return g.level == 2 && g.key[0] == Cell{};
+    });
+    require(null_detail != got.end() && std::holds_alternative<std::monostate>(null_detail->key[0]),
+            "input NULL key is preserved and distinct from an omitted subtotal column");
+    const auto subtotal = std::ranges::find_if(got, [](const Got& g) {
+        return g.level == 1 && g.key.size() == 1 && std::holds_alternative<std::string>(g.key[0]) &&
+               std::get<std::string>(g.key[0]) == "a";
+    });
+    require(subtotal != got.end() && subtotal->rows == 3 && subtotal->sum == 13,
+            "prefix subtotal aggregates original detail rows only");
+
+    // Empty detail set still yields exactly one level-zero grand total with zero partials.
+    RollupEmitter empty(rolled);
+    std::size_t empty_rows = 0;
+    empty.finish([&](std::size_t level, const PartialRow&) {
+        require(level == 0, "empty relation only publishes the grand total");
+        ++empty_rows;
+    });
+    require(empty_rows == 1, "empty rollup has one grand total row");
+}
 }
 
 int main(int argc, char** argv)
@@ -396,7 +542,8 @@ int main(int argc, char** argv)
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite},
+            {"rollup", rollup_suite}, {"rollup_lifecycle", rollup_lifecycle_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }

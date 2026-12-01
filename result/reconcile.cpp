@@ -239,13 +239,18 @@ std::string key_context(std::span<const Cell> key)
     return message + "]";
 }
 
-void compare_group(ResultReader& result, std::span<const Cell> key, const RefAggregate& reference)
+void compare_group(ResultReader& result, std::size_t level, std::span<const Cell> key,
+                   const RefAggregate& reference)
 {
     const auto observed = result.next();
     if (!observed) {
         throw std::runtime_error("published result is missing expected key " + key_context(key));
     }
-    const auto decoded = result.plan().keys().decode(observed->key);
+    if (observed->level != level) {
+        throw std::runtime_error("published rollup level " + std::to_string(observed->level) +
+                                 " differs from expected level " + std::to_string(level));
+    }
+    const auto decoded = result.plan().keys().decode_level(observed->key, level);
     if (!std::ranges::equal(key, decoded)) {
         throw std::runtime_error("published key " + key_context(decoded) +
                                  " differs from reference " + key_context(key));
@@ -260,11 +265,52 @@ void compare_group(ResultReader& result, std::span<const Cell> key, const RefAgg
     }
 }
 
+// Builds the expected rows for one rollup level from the sorted reference rows. Each level
+// is an independent grouping over its prefix, so subtotals are computed from raw rows only.
+std::uint64_t compare_level(const Reference& reference, const Plan& plan,
+                            const Projection& projection, ResultReader& observed, std::size_t level)
+{
+    std::uint64_t groups = 0;
+    for (std::size_t first = 0; first < reference.rows.size();) {
+        RefAggregate aggregate(plan, projection);
+        std::size_t next = first;
+        auto same_prefix = [&](const RefRow& candidate) {
+            for (std::size_t field = 0; field < level; ++field) {
+                if (compare_cells(reference.rows[first].cells[field], candidate.cells[field]) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        while (next < reference.rows.size() && same_prefix(reference.rows[next])) {
+            aggregate.add(reference.rows[next]);
+            ++next;
+        }
+        const auto key = std::span<const Cell>(reference.rows[first].cells).first(level);
+        compare_group(observed, level, key, aggregate);
+        ++groups;
+        first = next;
+    }
+    return groups;
+}
+
 std::uint64_t compare_all(const Reference& reference, const Plan& plan,
                           const Projection& projection, ResultReader& observed)
 {
+    if (plan.rollup()) {
+        const auto width = plan.keys().fields().size();
+        std::uint64_t groups = 0;
+        if (reference.rows.empty()) {
+            compare_group(observed, 0, {}, RefAggregate(plan, projection));
+            return 1;
+        }
+        for (std::size_t level = 0; level <= width; ++level) {
+            groups = add_count(groups, compare_level(reference, plan, projection, observed, level));
+        }
+        return groups;
+    }
     if (reference.rows.empty() && plan.keys().fields().empty()) {
-        compare_group(observed, {}, RefAggregate(plan, projection));
+        compare_group(observed, 0, {}, RefAggregate(plan, projection));
         return 1;
     }
     std::uint64_t groups = 0;
@@ -276,7 +322,7 @@ std::uint64_t compare_all(const Reference& reference, const Plan& plan,
             aggregate.add(reference.rows[next]);
             ++next;
         } while (next < reference.rows.size() && projection.compare(pivot, reference.rows[next]) == 0);
-        compare_group(observed, projection.key(pivot), aggregate);
+        compare_group(observed, plan.keys().fields().size(), projection.key(pivot), aggregate);
         ++groups;
         first = next;
     }

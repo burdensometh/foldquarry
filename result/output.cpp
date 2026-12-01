@@ -54,8 +54,32 @@ std::vector<Value> get_values(Decoder& in, const Plan& plan)
     return values;
 }
 
-void check_order(const Plan& plan, const std::optional<Key>& previous, const Key& key)
+void check_order(const Plan& plan, const std::optional<std::size_t>& previous_level,
+                 const std::optional<Key>& previous, std::size_t level, const Key& key)
 {
+    const auto width = plan.keys().fields().size();
+    if (plan.rollup()) {
+        if (level > width) {
+            throw std::runtime_error("rollup result level exceeds key width");
+        }
+        plan.keys().validate_level(key, level);
+        // The stored key must be exactly the level prefix: no trailing columns may remain.
+        if (plan.keys().prefix_length(key, level) != key.bytes.size()) {
+            throw std::runtime_error("rollup result key width does not match its level");
+        }
+        if (previous_level) {
+            if (level < *previous_level) {
+                throw std::runtime_error("rollup result levels must be non-decreasing");
+            }
+            if (level == *previous_level && previous && !(previous.value() < key)) {
+                throw std::runtime_error("result keys must be unique and strictly increasing within a level");
+            }
+        }
+        return;
+    }
+    if (level != width) {
+        throw std::runtime_error("non-rollup result must carry full-width keys");
+    }
     if (previous && !(previous.value() < key)) {
         throw std::runtime_error("result keys must be unique and strictly increasing");
     }
@@ -124,16 +148,27 @@ ResultWriter::ResultWriter(const fs::path& output, const Plan& plan)
 
 void ResultWriter::append(const PartialRow& row)
 {
-    check_order(plan_, previous_, row.key);
-    if (row.partial.rows == 0 && !plan_.keys().fields().empty()) {
+    append(plan_.keys().fields().size(), row);
+}
+
+void ResultWriter::append(std::size_t level, const PartialRow& row)
+{
+    check_order(plan_, previous_level_, previous_, level, row.key);
+    // An empty partial is only valid for the single level-zero grand total: either a global
+    // aggregation (key width zero) or an empty input under rollup.
+    if (row.partial.rows == 0 && level != 0) {
         throw std::runtime_error("cannot publish empty keyed group");
     }
     const auto values = finalize(plan_, row.partial);
     Encoder out;
+    if (plan_.rollup()) {
+        out.u8(static_cast<std::uint8_t>(level));
+    }
     out.text(row.key.bytes);
     put_values(out, values);
     frame_.append(out.bytes());
     previous_ = row.key;
+    previous_level_ = level;
 }
 
 FrameSummary ResultWriter::finish()
@@ -158,13 +193,18 @@ std::optional<ResultRow> ResultReader::next()
         return std::nullopt;
     }
     Decoder in(*bytes);
+    std::size_t level = plan_.keys().fields().size();
+    if (plan_.rollup()) {
+        level = in.u8();
+    }
     Key key{std::string(in.text(max_record_bytes / 2))};
-    check_order(plan_, previous_, key);
+    check_order(plan_, previous_level_, previous_, level, key);
     auto values = get_values(in, plan_);
     in.end();
     validate_result_values(plan_, values);
     previous_ = key;
-    return ResultRow{std::move(key), std::move(values)};
+    previous_level_ = level;
+    return ResultRow{std::move(key), level, std::move(values)};
 }
 
 FrameSummary ResultReader::summary() const

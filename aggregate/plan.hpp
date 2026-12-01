@@ -27,14 +27,16 @@ struct OutputBinding {
 
 class Plan {
 public:
-    Plan(Schema schema, std::vector<std::size_t> groups, std::vector<Expression> expressions);
+    Plan(Schema schema, std::vector<std::size_t> groups, std::vector<Expression> expressions,
+         bool rollup = false);
     [[nodiscard]] static Plan bind(Schema schema, std::span<const std::string> groups,
-                                   std::span<const std::string> expressions);
+                                   std::span<const std::string> expressions, bool rollup = false);
     [[nodiscard]] const Schema& schema() const noexcept;
     [[nodiscard]] const KeyLayout& keys() const noexcept;
     [[nodiscard]] const std::vector<OutputBinding>& outputs() const noexcept;
     [[nodiscard]] const std::vector<MeasureLayout>& measures() const noexcept;
     [[nodiscard]] const std::vector<Expression>& expressions() const noexcept;
+    [[nodiscard]] bool rollup() const noexcept;
     [[nodiscard]] const std::string& descriptor() const noexcept;
     [[nodiscard]] std::uint64_t fingerprint() const noexcept;
     [[nodiscard]] static Plan decode(std::string_view bytes);
@@ -45,6 +47,7 @@ private:
     std::vector<OutputBinding> outputs_;
     std::vector<MeasureLayout> measures_;
     std::string descriptor_;
+    bool rollup_;
 };
 
 constexpr std::size_t max_expressions = 128;

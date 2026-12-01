@@ -22,7 +22,7 @@ void room(const Key& key, std::size_t added)
 
 class KeyCursor {
 public:
-    explicit KeyCursor(std::string_view bytes) : bytes_(bytes)
+    explicit KeyCursor(std::string_view bytes) : bytes_(bytes), original_(bytes)
     {
         if (bytes.size() > key_limit) {
             throw std::runtime_error("normalized key exceeds v1 key limit");
@@ -81,8 +81,42 @@ public:
         }
     }
 
+    // Reads exactly `level` leading key cells. When level < types, trailing bytes are left
+    // unconsumed so the caller can locate the next column boundary.
+    std::vector<Cell> read_cells(std::span<const Type> types, std::size_t level)
+    {
+        if (level > types.size()) {
+            throw std::runtime_error("rollup level exceeds key width");
+        }
+        std::vector<Cell> cells;
+        cells.reserve(level);
+        for (std::size_t index = 0; index < level; ++index) {
+            if (!present()) {
+                cells.emplace_back();
+            } else if (types[index] == Type::integer) {
+                cells.emplace_back(integer());
+            } else {
+                std::string text;
+                this->text(&text);
+                cells.emplace_back(std::move(text));
+            }
+        }
+        return cells;
+    }
+
+    void skip_cells(std::span<const Type> types, std::size_t level)
+    {
+        static_cast<void>(read_cells(types, level));
+    }
+
+    [[nodiscard]] std::size_t consumed() const noexcept
+    {
+        return static_cast<std::size_t>(original_.size() - bytes_.size());
+    }
+
 private:
     std::string_view bytes_;
+    std::string_view original_;
 
     char take()
     {
@@ -175,21 +209,16 @@ const std::vector<Type>& KeyLayout::types() const noexcept
 
 std::vector<Cell> KeyLayout::decode(const Key& key) const
 {
+    return decode_level(key, types_.size());
+}
+
+std::vector<Cell> KeyLayout::decode_level(const Key& key, std::size_t level) const
+{
     KeyCursor cursor(key.bytes);
-    std::vector<Cell> cells;
-    cells.reserve(types_.size());
-    for (const auto type : types_) {
-        if (!cursor.present()) {
-            cells.emplace_back();
-        } else if (type == Type::integer) {
-            cells.emplace_back(cursor.integer());
-        } else {
-            std::string text;
-            cursor.text(&text);
-            cells.emplace_back(std::move(text));
-        }
+    auto cells = cursor.read_cells(types_, level);
+    if (level == types_.size()) {
+        cursor.finish();
     }
-    cursor.finish();
     return cells;
 }
 
@@ -214,17 +243,29 @@ Key KeyLayout::encode(std::span<const Cell> cells) const
 
 void KeyLayout::validate(const Key& key) const
 {
-    KeyCursor cursor(key.bytes);
-    for (const auto type : types_) {
-        if (cursor.present()) {
-            if (type == Type::integer) {
-                static_cast<void>(cursor.integer());
-            } else {
-                cursor.text(nullptr);
-            }
-        }
+    validate_level(key, types_.size());
+}
+
+void KeyLayout::validate_level(const Key& key, std::size_t level) const
+{
+    if (level > types_.size()) {
+        throw std::runtime_error("rollup level exceeds key width");
     }
-    cursor.finish();
+    KeyCursor cursor(key.bytes);
+    cursor.skip_cells(types_, level);
+    if (level == types_.size()) {
+        cursor.finish();
+    }
+}
+
+std::size_t KeyLayout::prefix_length(const Key& key, std::size_t level) const
+{
+    if (level > types_.size()) {
+        throw std::runtime_error("rollup level exceeds key width");
+    }
+    KeyCursor cursor(key.bytes);
+    cursor.skip_cells(types_, level);
+    return cursor.consumed();
 }
 
 std::uint64_t KeyLayout::fingerprint() const noexcept

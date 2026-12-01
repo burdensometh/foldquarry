@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -19,13 +20,22 @@ using Arguments = std::span<const std::string_view>;
 class Options {
 public:
     Options(Arguments arguments, std::initializer_list<std::string_view> single,
-            std::initializer_list<std::string_view> multiple)
+            std::initializer_list<std::string_view> multiple,
+            std::initializer_list<std::string_view> flags = {})
     {
         while (!arguments.empty()) {
             const auto name = arguments.front();
+            const bool is_flag = std::ranges::find(flags, name) != flags.end();
             const bool accepts_one = std::ranges::find(single, name) != single.end();
-            if (!accepts_one && std::ranges::find(multiple, name) == multiple.end()) {
+            if (!is_flag && !accepts_one && std::ranges::find(multiple, name) == multiple.end()) {
                 throw std::invalid_argument("unknown option: " + std::string(name));
+            }
+            if (is_flag) {
+                if (!flags_.insert(std::string(name)).second) {
+                    throw std::invalid_argument("repeated option: " + std::string(name));
+                }
+                arguments = arguments.subspan(1);
+                continue;
             }
             if (arguments.size() < 2) {
                 throw std::invalid_argument("missing value for: " + std::string(name));
@@ -59,7 +69,12 @@ public:
 
     [[nodiscard]] bool has(std::string_view name) const
     {
-        return options_.contains(name);
+        return options_.contains(name) || flags_.contains(std::string(name));
+    }
+
+    [[nodiscard]] bool flag(std::string_view name) const
+    {
+        return flags_.contains(std::string(name));
     }
 
     [[nodiscard]] std::vector<std::string> all(std::string_view name) const
@@ -85,6 +100,7 @@ public:
 
 private:
     std::map<std::string_view, std::vector<std::string>> options_;
+    std::set<std::string> flags_;
 };
 
 class InjectedFailure : public std::runtime_error {
@@ -182,13 +198,13 @@ void unpack(Arguments args, std::ostream& output, std::ostream& errors)
 void run(Arguments args, std::ostream& output, std::ostream& errors)
 {
     const Options opts(args, {"--input", "--work", "--group", "--budget", "--partitions",
-                             "--fan-in", "--vector-rows", "--fault"}, {"--agg"});
+                             "--fan-in", "--vector-rows", "--fault"}, {"--agg"}, {"--rollup"});
     const auto input = fs::path(opts.require("--input"));
     const auto workspace = fs::path(opts.require("--work"));
     const auto groups = split_groups(opts.require("--group"));
     const auto expressions = opts.all("--agg");
     const BatchReader reader(input);
-    auto plan = Plan::bind(reader.schema(), groups, expressions);
+    auto plan = Plan::bind(reader.schema(), groups, expressions, opts.flag("--rollup"));
     Settings settings;
     settings.budget = opts.number("--budget", settings.budget);
     settings.partitions = opts.number32("--partitions", settings.partitions);
@@ -269,7 +285,7 @@ void print_help(std::ostream& out)
         "  fq pack --input FILE|- --output FILE [--batch-rows N]\n"
         "  fq unpack --input FILE\n"
         "  fq run --input FILE --work DIR --group FIELD[,FIELD]|- --agg ALIAS=OP[:FIELD] ...\n"
-        "         [--budget BYTES] [--partitions N] [--fan-in N] [--vector-rows N]\n"
+        "         [--rollup] [--budget BYTES] [--partitions N] [--fan-in N] [--vector-rows N]\n"
         "  fq resume --work DIR\n"
         "  fq inspect --work DIR\n"
         "  fq verify --work DIR\n"
@@ -277,6 +293,7 @@ void print_help(std::ostream& out)
         "  fq read-run --input FILE\n"
         "  fq export (--work DIR|--input FILE) [--from-cell TOKEN ...] [--limit N]\n\n"
         "Operations: count (all rows), count:FIELD, sum:FIELD, avg:FIELD.\n"
+        "--rollup adds every key-column prefix subtotal and a grand total, tagged by __level.\n"
         "run/resume accept --fault EVENT:N:error|exit for local deterministic checks.\n";
 }
 

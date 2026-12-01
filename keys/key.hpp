@@ -22,8 +22,12 @@ public:
     [[nodiscard]] const std::vector<std::size_t>& fields() const noexcept;
     [[nodiscard]] const std::vector<Type>& types() const noexcept;
     [[nodiscard]] std::vector<Cell> decode(const Key& key) const;
+    [[nodiscard]] std::vector<Cell> decode_level(const Key& key, std::size_t level) const;
     [[nodiscard]] Key encode(std::span<const Cell> cells) const;
     void validate(const Key& key) const;
+    void validate_level(const Key& key, std::size_t level) const;
+    // Byte offset at which the key column at `level` begins; equal to the size of a level prefix.
+    [[nodiscard]] std::size_t prefix_length(const Key& key, std::size_t level) const;
     [[nodiscard]] std::uint64_t fingerprint() const noexcept;
 private:
     std::vector<std::size_t> fields_;

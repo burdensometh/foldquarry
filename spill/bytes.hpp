@@ -32,6 +32,7 @@ public:
     [[nodiscard]] Wide wide();
     [[nodiscard]] std::string_view raw(std::size_t count);
     [[nodiscard]] std::string_view text(std::size_t limit = max_record_bytes);
+    [[nodiscard]] bool eof() const noexcept;
     void end() const;
 private:
     std::string_view remaining_;

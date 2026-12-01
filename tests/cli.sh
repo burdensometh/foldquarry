@@ -82,3 +82,18 @@ if "$fq" verify --work corrupted; then
     echo 'corrupt trailer accepted' >&2
     exit 1
 fi
+
+# ROLLUP: hierarchy levels, NULL vs omitted distinction, memory/external equivalence.
+"$fq" run --work roll-mem --input input.fqbatch --budget 8192 --partitions 3 --fan-in 2 \
+  --group k --agg n=count --agg s=sum:v --rollup > /dev/null
+"$fq" run --work roll-disk --input input.fqbatch --budget 210 --partitions 3 --fan-in 2 \
+  --group k --agg n=count --agg s=sum:v --rollup > /dev/null
+cmp roll-mem/final.fqresult roll-disk/final.fqresult
+"$fq" export --work roll-disk > rollup.tsv
+printf 'k\t__level\tn\ts\n*\t0\t6\t22\n\\N\t1\t1\t0\na\t1\t2\t10\nb\t1\t2\t12\nc\t1\t1\t\\N\n' > rollup.expected
+cmp rollup.expected rollup.tsv
+"$fq" reconcile --work roll-disk | grep -q 'groups=5'
+if "$fq" run --work roll-global --input input.fqbatch --group - --agg n=count --rollup; then
+    echo 'rollup accepted a global (keyless) query' >&2
+    exit 1
+fi
