@@ -24,6 +24,15 @@ void print_key_cells(const Plan& plan, const Key& key, std::ostream& out)
     }
 }
 
+void print_representative(const Representative& representative, std::ostream& out)
+{
+    if (!representative.found) {
+        out << "\\N\t\\N";
+        return;
+    }
+    out << representative.origin.batch << '\t' << representative.origin.row;
+}
+
 std::optional<Key> lower_bound(const Plan& plan, const ResultRange& range)
 {
     if (!range.at_least) {
@@ -58,7 +67,7 @@ ExportStats export_result(const fs::path& file, std::ostream& out, const ResultR
         first = false;
         out << output.name;
     }
-    out << '\n';
+    out << "\tsource_batch\tsource_row\n";
     ExportStats stats;
     while (const auto row = reader.next()) {
         stats.scanned = add_count(stats.scanned, 1);
@@ -72,6 +81,8 @@ ExportStats export_result(const fs::path& file, std::ostream& out, const ResultR
             }
             out << value_text(row->values[index]);
         }
+        out << '\t';
+        print_representative(row->representative, out);
         out << '\n';
         stats.emitted = add_count(stats.emitted, 1);
     }
@@ -111,7 +122,7 @@ RunInfo export_run(const fs::path& file, std::ostream& out)
             out << '\t' << name << ":sum";
         }
     }
-    out << '\n';
+    out << "\tsource_batch\tsource_row\n";
     while (const auto row = reader.next()) {
         print_key_cells(plan, row->key, out);
         out << row->partial.rows;
@@ -122,6 +133,8 @@ RunInfo export_run(const fs::path& file, std::ostream& out)
                 out << '\t' << wide_text(measure.sum);
             }
         }
+        out << '\t';
+        print_representative(row->partial.representative, out);
         out << '\n';
     }
     if (!out) {

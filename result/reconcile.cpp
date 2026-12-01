@@ -13,6 +13,7 @@ namespace fq {
 namespace {
 struct RefRow {
     std::vector<Cell> cells;
+    Origin origin;
 };
 
 int compare_text(std::string_view left, std::string_view right)
@@ -66,9 +67,10 @@ public:
         }
     }
 
-    [[nodiscard]] RefRow row(const Batch& source, std::size_t index) const
+    [[nodiscard]] RefRow row(const Batch& source, std::size_t index, Origin origin) const
     {
         RefRow result;
+        result.origin = origin;
         result.cells.reserve(fields_.size());
         for (const auto field : fields_) {
             result.cells.push_back(source.column(field).at(index));
@@ -118,6 +120,10 @@ public:
     void add(const RefRow& row)
     {
         ++rows_;
+        if (rows_ == 1) {
+            representative_ = row.origin;
+            found_ = true;
+        }
         for (std::size_t index = 0; index < totals_.size(); ++index) {
             const auto& expression = plan_.expressions()[index];
             if (expression.operation == Operation::count_all) {
@@ -133,6 +139,11 @@ public:
                 total.sum += static_cast<Wide>(std::get<std::int64_t>(value));
             }
         }
+    }
+
+    [[nodiscard]] Representative representative() const
+    {
+        return {representative_, found_};
     }
 
     [[nodiscard]] Value value(std::size_t index) const
@@ -162,6 +173,8 @@ private:
     const Projection& projection_;
     std::vector<RefTotal> totals_;
     std::uint64_t rows_ = 0;
+    Origin representative_;
+    bool found_ = false;
 };
 
 std::uint64_t projected_charge(const RefRow& row)
@@ -198,25 +211,32 @@ Reference read_reference(const fs::path& path, const Catalogue& catalogue,
     Reference result;
     result.rows.reserve(checked_size(catalogue.metrics.input_rows));
     result.projected = result.rows.capacity() * sizeof(RefRow);
+    std::uint64_t locator = 0;
     while (const auto batch = reader.next()) {
         result.batches = add_count(result.batches, 1);
         if (batch->size() > catalogue.metrics.input_rows - result.rows.size()) {
             throw std::runtime_error("sealed input exceeds registered row count");
         }
         for (std::size_t row = 0; row < batch->size(); ++row) {
-            auto projected = projection.row(*batch, row);
+            // Non-empty batches only: an empty batch never holds a source row.
+            auto projected = projection.row(*batch, row, Origin{locator, row});
             result.projected = add_count(result.projected, projected_charge(projected));
             if (result.projected > limits.projected_bytes) {
                 throw std::length_error("reconciliation exceeds projection byte limit");
             }
             result.rows.push_back(std::move(projected));
         }
+        if (batch->size() != 0) {
+            locator = add_count(locator, 1);
+        }
     }
     if (result.rows.size() != catalogue.metrics.input_rows ||
         result.batches != catalogue.metrics.input_batches) {
         throw std::runtime_error("reference input does not match registered counts");
     }
-    std::ranges::sort(result.rows, [&projection](const RefRow& a, const RefRow& b) {
+    // Stable ordering keeps equal keys in input order so the first row of a
+    // group is its earliest source record.
+    std::ranges::stable_sort(result.rows, [&projection](const RefRow& a, const RefRow& b) {
         return projection.compare(a, b) < 0;
     });
     return result;
@@ -257,6 +277,11 @@ void compare_group(ResultReader& result, std::span<const Cell> key, const RefAgg
                 " differs for key " + key_context(key) + " (expected " + value_text(expected) +
                 ", observed " + value_text(observed->values[index]) + ")");
         }
+    }
+    if (reference.representative() != observed->representative) {
+        throw std::runtime_error("source representative differs for key " + key_context(key) +
+            " (expected batch " + std::to_string(reference.representative().origin.batch) +
+            " row " + std::to_string(reference.representative().origin.row) + ")");
     }
 }
 

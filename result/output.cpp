@@ -128,9 +128,20 @@ void ResultWriter::append(const PartialRow& row)
     if (row.partial.rows == 0 && !plan_.keys().fields().empty()) {
         throw std::runtime_error("cannot publish empty keyed group");
     }
+    if (row.partial.representative.found && row.partial.rows == 0) {
+        throw std::runtime_error("cannot publish representative without source rows");
+    }
+    if (!row.partial.representative.found && !plan_.keys().fields().empty()) {
+        throw std::runtime_error("keyed result group requires a source representative");
+    }
     const auto values = finalize(plan_, row.partial);
     Encoder out;
     out.text(row.key.bytes);
+    out.u8(static_cast<std::uint8_t>(row.partial.representative.found));
+    if (row.partial.representative.found) {
+        out.u64(row.partial.representative.origin.batch);
+        out.u64(row.partial.representative.origin.row);
+    }
     put_values(out, values);
     frame_.append(out.bytes());
     previous_ = row.key;
@@ -160,11 +171,26 @@ std::optional<ResultRow> ResultReader::next()
     Decoder in(*bytes);
     Key key{std::string(in.text(max_record_bytes / 2))};
     check_order(plan_, previous_, key);
+    Representative representative;
+    const auto present = in.u8();
+    if (present > 1) {
+        throw std::runtime_error("invalid result representative marker");
+    }
+    representative.found = present == 1;
+    if (representative.found) {
+        representative.origin = {in.u64(), in.u64()};
+        if (representative.origin.row >= max_batch_rows) {
+            throw std::runtime_error("result representative lies outside a source batch");
+        }
+    }
     auto values = get_values(in, plan_);
     in.end();
     validate_result_values(plan_, values);
+    if (!representative.found && !plan_.keys().fields().empty()) {
+        throw std::runtime_error("keyed result group has no source representative");
+    }
     previous_ = key;
-    return ResultRow{std::move(key), std::move(values)};
+    return ResultRow{std::move(key), representative, std::move(values)};
 }
 
 FrameSummary ResultReader::summary() const

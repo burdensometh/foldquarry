@@ -19,7 +19,7 @@ grep -Eq '^flushes=[1-9]' disk.status
 cmp mem.tsv disk.tsv
 cmp disk.tsv file.tsv
 cmp mem/final.fqresult disk/final.fqresult
-printf 'k\tn\tpresent\ts\ta\n\\N\t1\t1\t0\t0/1\na\t2\t1\t10\t10/1\nb\t2\t2\t12\t6/1\nc\t1\t0\t\\N\t\\N\n' > expected
+printf 'k\tn\tpresent\ts\ta\tsource_batch\tsource_row\n\\N\t1\t1\t0\t0/1\t2\t0\na\t2\t1\t10\t10/1\t0\t1\nb\t2\t2\t12\t6/1\t0\t0\nc\t1\t0\t\\N\t\\N\t2\t1\n' > expected
 cmp expected disk.tsv
 "$fq" read-run --input "$(find disk -name 'src-1-*.fqspill')" > partial.tsv
 "$fq" verify --work disk | grep 'registered_rows=6'

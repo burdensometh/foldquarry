@@ -2,6 +2,7 @@
 #include "column/archive.hpp"
 #include "column/text.hpp"
 #include "keys/project.hpp"
+#include "result/reconcile.hpp"
 #include "schedule/engine.hpp"
 
 #include <algorithm>
@@ -163,10 +164,13 @@ void aggregate_suite()
     Partial a(plan);
     Partial b(plan);
     for (std::size_t row = 0; row < batch.size(); ++row) {
-        values.add(row < 2 ? a : b, row);
+        values.add(row < 2 ? a : b, row, Origin{0, row});
     }
     require(wide_text(a.measures[0].sum) == "18446744073709551614", "wide partial");
+    require(a.representative == Representative{{0, 0}, true} &&
+            b.representative == Representative{{0, 2}, true}, "first row representative");
     merge_partial(a, b, plan);
+    require(a.representative == Representative{{0, 0}, true}, "merged representative is earliest row");
     const auto result = finalize(plan, a);
     require(value_text(result[0]) == "5" && value_text(result[1]) == "4", "counts");
     require(value_text(result[2]) == "9223372036854775806", "sum");
@@ -179,8 +183,8 @@ void aggregate_suite()
 
     GroupTable table(plan, 1);
     auto keys = KeyProjection(plan.keys(), batch).encode(0, batch.size());
-    require(table.add(keys[0], values, 0) == Admission::oversize, "one group progress");
-    require(table.add(keys[1], values, 1) == Admission::added, "repeat needs no reservation");
+    require(table.add(keys[0], values, 0, Origin{0, 0}) == Admission::oversize, "one group progress");
+    require(table.add(keys[1], values, 1, Origin{0, 1}) == Admission::added, "repeat needs no reservation");
     require(table.drain_sorted().front().partial.rows == 2 && table.empty(), "drain");
 }
 
@@ -197,6 +201,7 @@ void spill_suite()
     RunWriter right(path2, plan, domain);
     Partial stats(plan);
     stats.rows = 2;
+    stats.representative = {{4, 7}, true};
     stats.measures.front() = {2, 2 * static_cast<Wide>(hi)};
     left.append({key, stats});
     rejects([&] { left.append({key, stats}); }, "strictly increasing");
@@ -235,6 +240,9 @@ void spill_suite()
     FrameWriter final(wrong_result, result_magic, plan.descriptor());
     Encoder values;
     values.text(key.bytes);
+    values.u8(1);
+    values.u64(0);
+    values.u64(0);
     values.u64(10);
     values.u64(1);
     values.u8(1);
@@ -275,7 +283,8 @@ void lifecycle_suite()
     std::ostringstream ranged;
     const auto page = export_workspace(slow, ranged, {std::vector<std::string>{"b", "-1"}, 1});
     require(page.scanned == 4 && page.emitted == 1 &&
-        ranged.str() == "k\tbucket\trows\tvalid\ts\ta\nb\t-1\t1\t0\t\\N\t\\N\n", "inclusive range");
+        ranged.str() == "k\tbucket\trows\tvalid\ts\ta\tsource_batch\tsource_row\nb\t-1\t1\t0\t\\N\t\\N\t0\t1\n",
+        "inclusive range");
 
     const auto partial = temp.path / "partial";
     rejects([&] {
@@ -302,8 +311,70 @@ void lifecycle_suite()
     const auto empty_keyed = temp.path / "empty-keyed";
     static_cast<void>(start({empty_global, empty_source, global_plan, {1, 1, 2, 2}}));
     static_cast<void>(start({empty_keyed, empty_source, query, {1, 1, 2, 2}}));
-    require(exported(empty_global) == "n\ts\n0\t\\N\n" &&
-            exported(empty_keyed) == "k\tbucket\trows\tvalid\ts\ta\n", "empty relation semantics");
+    require(exported(empty_global) == "n\ts\tsource_batch\tsource_row\n0\t\\N\t\\N\t\\N\n" &&
+            exported(empty_keyed) == "k\tbucket\trows\tvalid\ts\ta\tsource_batch\tsource_row\n",
+            "empty relation semantics");
+
+    // Empty batches occupy frame ordinals but never become a source row, so
+    // they must not shift the locators of later representatives.
+    const auto spaced_path = temp.path / "spaced.fqbatch";
+    BatchWriter spaced(spaced_path, fixture_schema());
+    const auto row_batch = [](std::span<const std::pair<std::string, std::int64_t>> rows) {
+        Batch batch(fixture_schema());
+        for (const auto& [key, value] : rows) {
+            batch.append(std::array<Cell, 3>{key, std::int64_t(1), Cell(value)});
+        }
+        return batch;
+    };
+    const std::pair<std::string, std::int64_t> a1{"a", 1};
+    const std::pair<std::string, std::int64_t> b2{"b", 2};
+    const std::pair<std::string, std::int64_t> a3{"a", 3};
+    const std::pair<std::string, std::int64_t> b4{"b", 4};
+    const std::pair<std::string, std::int64_t> c5{"c", 5};
+    const std::pair<std::string, std::int64_t> c6{"c", 6};
+    const std::pair<std::string, std::int64_t> a7{"a", 7};
+    const std::array first_batch{a1, b2};
+    const std::array mixed_batch{a3, c5, b4};
+    const std::array last_batch{c6, a7};
+    spaced.append(row_batch(first_batch));
+    spaced.append(Batch(fixture_schema()));
+    spaced.append(row_batch(mixed_batch));
+    spaced.append(row_batch(last_batch));
+    static_cast<void>(spaced.finish());
+    const auto plain_path = temp.path / "plain.fqbatch";
+    BatchWriter plain_writer(plain_path, fixture_schema());
+    plain_writer.append(row_batch(first_batch));
+    plain_writer.append(row_batch(mixed_batch));
+    plain_writer.append(row_batch(last_batch));
+    static_cast<void>(plain_writer.finish());
+    const std::array spaced_expr{std::string("n=count"), std::string("s=sum:v")};
+    const std::array spaced_groups{std::string("k")};
+    const auto spaced_plan = Plan::bind(fixture_schema(), spaced_groups, spaced_expr);
+    const auto spaced_ws = temp.path / "spaced-ws";
+    const auto plain_ws = temp.path / "plain-ws";
+    static_cast<void>(start({spaced_ws, spaced_path, spaced_plan, {4096, 2, 2, 2}}));
+    static_cast<void>(start({plain_ws, plain_path, spaced_plan, {4096, 2, 2, 2}}));
+    require(exported(spaced_ws) == exported(plain_ws) &&
+            exported(plain_ws) == "k\tn\ts\tsource_batch\tsource_row\n"
+                                   "a\t3\t11\t0\t0\nb\t2\t6\t0\t1\nc\t2\t11\t1\t1\n",
+            "empty batches do not shift source locators");
+    static_cast<void>(reconcile(spaced_ws));
+
+    // Resume from a mid-batch checkpoint that follows an empty batch and still
+    // reports each group's earliest source row.
+    const auto interrupted = temp.path / "empty-resume";
+    rejects([&] {
+        static_cast<void>(start({interrupted, spaced_path, spaced_plan, {150, 2, 2, 1}},
+            [](const FaultContext& context) {
+                if (context.event == Event::after_ingest_commit && context.occurrence == 3) {
+                    throw std::runtime_error("stop after second flush");
+                }
+            }));
+    }, "stop after second flush");
+    require(read_catalogue(interrupted).ingest_point->rows_in_batch == 1,
+            "mid-batch checkpoint committed");
+    static_cast<void>(resume(interrupted));
+    require(exported(interrupted) == exported(spaced_ws), "mid-batch resume keeps source locators");
 
     WorkspaceLock lock(slow);
     rejects([&] { static_cast<void>(resume(slow)); }, "acquire workspace lock");
@@ -339,9 +410,12 @@ void oracle_suite()
         std::uint64_t rows = 0;
         std::uint64_t valid = 0;
         Wide sum = 0;
+        Origin first;
+        bool found = false;
     };
     std::map<std::optional<std::int64_t>, Reference> sorted;
     BatchWriter writer(path, schema);
+    std::uint64_t batch_ordinal = 0;
     for (int b = 0; b < 11; ++b) {
         Batch data(schema);
         for (int i = 0; i < 31; ++i) {
@@ -352,6 +426,10 @@ void oracle_suite()
                 std::optional<std::int64_t>{counter % 7 == 0 ? hi : counter - 70};
             auto& ref = sorted[key];
             ++ref.rows;
+            if (!ref.found) {
+                ref.first = Origin{batch_ordinal, static_cast<std::uint64_t>(i)};
+                ref.found = true;
+            }
             if (value) {
                 ++ref.valid;
                 ref.sum += *value;
@@ -359,13 +437,14 @@ void oracle_suite()
             data.append(std::array<Cell, 2>{key ? Cell(*key) : Cell{}, value ? Cell(*value) : Cell{}});
         }
         writer.append(data);
+        ++batch_ordinal;
         if (b == 3) {
             writer.append(Batch(schema));
         }
     }
     static_cast<void>(writer.finish());
     std::ostringstream expected;
-    expected << "category\tn\tnon_null\ts\taverage\n";
+    expected << "category\tn\tnon_null\ts\taverage\tsource_batch\tsource_row\n";
     for (const auto& [key, row] : sorted) {
         expected << (key ? std::to_string(*key) : "\\N") << '\t' << row.rows << '\t' << row.valid << '\t';
         if (row.valid) {
@@ -376,7 +455,7 @@ void oracle_suite()
         } else {
             expected << "\\N\t\\N";
         }
-        expected << '\n';
+        expected << '\t' << row.first.batch << '\t' << row.first.row << '\n';
     }
     constexpr std::array settings{
         Settings{262144, 1, 16, 15}, Settings{660, 7, 2, 31},

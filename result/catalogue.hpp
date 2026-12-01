@@ -43,6 +43,9 @@ struct IngestPoint {
     FramePosition frame;
     std::uint64_t rows_before;
     std::uint32_t rows_in_batch;
+    // Zero-based locator of the batch holding the checkpoint row, counting only
+    // non-empty batches so empty batches never shift later source positions.
+    std::uint64_t batch_locator = 0;
     friend bool operator==(const IngestPoint&, const IngestPoint&) = default;
 };
 

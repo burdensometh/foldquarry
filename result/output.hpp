@@ -8,6 +8,7 @@ constexpr std::string_view result_magic = "FQFINAL1";
 
 struct ResultRow {
     Key key;
+    Representative representative;
     std::vector<Value> values;
 };
 

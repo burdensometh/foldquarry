@@ -14,7 +14,8 @@ struct TableUsage {
 class GroupTable {
 public:
     GroupTable(const Plan& plan, std::uint64_t budget);
-    [[nodiscard]] Admission add(Key& key, const BatchMeasures& measures, std::size_t row);
+    [[nodiscard]] Admission add(Key& key, const BatchMeasures& measures, std::size_t row,
+                                Origin origin);
     [[nodiscard]] std::vector<PartialRow> drain_sorted();
     [[nodiscard]] bool empty() const noexcept;
     [[nodiscard]] TableUsage usage() const noexcept;

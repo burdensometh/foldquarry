@@ -56,14 +56,14 @@ std::uint64_t GroupTable::bytes_for(const Key& key) const
     return key.bytes.capacity() + 1 + plan_.measures().size() * sizeof(Measure);
 }
 
-Admission GroupTable::add(Key& key, const BatchMeasures& measures, std::size_t row)
+Admission GroupTable::add(Key& key, const BatchMeasures& measures, std::size_t row, Origin origin)
 {
     usage_.probes = add_count(usage_.probes, 1);
     const auto hash = KeyHash{}(key);
     if (!slots_.empty()) {
         const auto index = locate(key, hash);
         if (slots_[index].row) {
-            measures.add(slots_[index].row->partial, row);
+            measures.add(slots_[index].row->partial, row, origin);
             return Admission::added;
         }
     }
@@ -89,7 +89,7 @@ Admission GroupTable::add(Key& key, const BatchMeasures& measures, std::size_t r
         rehash(target);
     }
     Partial partial(plan_);
-    measures.add(partial, row);
+    measures.add(partial, row, origin);
     const auto position = locate(key, hash);
     slots_[position] = {hash, PartialRow{std::move(key), std::move(partial)}};
     ++entries_;

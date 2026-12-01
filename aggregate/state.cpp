@@ -30,6 +30,22 @@ bool possible_sum(const Measure& measure)
 }
 }
 
+void observe(Representative& representative, Origin origin)
+{
+    if (!representative.found || origin < representative.origin) {
+        representative.origin = origin;
+        representative.found = true;
+    }
+}
+
+void merge_representative(Representative& destination, const Representative& source)
+{
+    if (!source.found) {
+        return;
+    }
+    observe(destination, source.origin);
+}
+
 Partial::Partial(const Plan& plan) : measures(plan.measures().size())
 {
 }
@@ -47,7 +63,7 @@ BatchMeasures::BatchMeasures(const Plan& plan, const Batch& batch) : rows_(batch
     }
 }
 
-void BatchMeasures::add(Partial& partial, std::size_t row) const
+void BatchMeasures::add(Partial& partial, std::size_t row, Origin origin) const
 {
     if (row >= rows_ || partial.measures.size() != lanes_.size()) {
         throw std::out_of_range("measure projection row or slot");
@@ -64,6 +80,7 @@ void BatchMeasures::add(Partial& partial, std::size_t row) const
             measure.sum = add_wide(measure.sum, lane.integers[row]);
         }
     }
+    observe(partial.representative, origin);
     partial.rows = total;
 }
 
@@ -71,6 +88,12 @@ void validate_partial(const Partial& partial, const Plan& plan)
 {
     if (partial.measures.size() != plan.measures().size()) {
         throw std::runtime_error("partial count differs from aggregate layout");
+    }
+    if (partial.representative.found != (partial.rows != 0)) {
+        throw std::runtime_error("partial representative disagrees with group row count");
+    }
+    if (partial.representative.found && partial.representative.origin.row >= max_batch_rows) {
+        throw std::runtime_error("partial representative lies outside a source batch");
     }
     for (std::size_t index = 0; index < partial.measures.size(); ++index) {
         const auto& measure = partial.measures[index];
@@ -94,12 +117,15 @@ void merge_partial(Partial& destination, const Partial& source, const Plan& plan
         left.count = add_count(left.count, right.count);
         left.sum = add_wide(left.sum, right.sum);
     }
+    merge_representative(destination.representative, source.representative);
     destination.rows = total;
 }
 
 void put_partial(Encoder& output, const Partial& partial)
 {
     output.u64(partial.rows);
+    output.u64(partial.representative.origin.batch);
+    output.u64(partial.representative.origin.row);
     for (const auto& measure : partial.measures) {
         output.u64(measure.count);
         output.wide(measure.sum);
@@ -110,6 +136,8 @@ Partial get_partial(Decoder& input, const Plan& plan)
 {
     Partial partial(plan);
     partial.rows = input.u64();
+    partial.representative.origin = {input.u64(), input.u64()};
+    partial.representative.found = partial.rows != 0;
     for (auto& measure : partial.measures) {
         measure.count = input.u64();
         measure.sum = input.wide();

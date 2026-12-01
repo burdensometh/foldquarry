@@ -83,6 +83,7 @@ void put_frontier(Encoder& out, const std::optional<IngestPoint>& point)
     out.u64(point->frame.prefix);
     out.u64(point->rows_before);
     out.u32(point->rows_in_batch);
+    out.u64(point->batch_locator);
 }
 
 std::optional<IngestPoint> get_frontier(Decoder& in)
@@ -95,7 +96,7 @@ std::optional<IngestPoint> get_frontier(Decoder& in)
         throw std::runtime_error("invalid ingest point marker");
     }
     const FramePosition position{in.u64(), in.u64(), in.u64()};
-    return IngestPoint{position, in.u64(), in.u32()};
+    return IngestPoint{position, in.u64(), in.u32(), in.u64()};
 }
 
 std::string catalogue_header(const Catalogue& cat)
@@ -298,6 +299,7 @@ void Catalogue::validate() const
         const auto& p = *ingest_point;
         if (p.frame.records != metrics.input_batches || p.frame.offset == 0 ||
             p.frame.offset >= input.bytes || p.rows_in_batch > max_batch_rows ||
+            p.batch_locator > p.frame.records ||
             (phase != Phase::ingest && p.rows_in_batch != 0) ||
             add_count(p.rows_before, p.rows_in_batch) != metrics.input_rows) {
             throw std::runtime_error("invalid committed input position");

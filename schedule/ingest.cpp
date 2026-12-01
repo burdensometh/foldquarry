@@ -90,6 +90,11 @@ void ingest(Execution& execution)
     };
 
     auto frame = reader.cursor();
+    // Batch locators count non-empty batches only. Empty batches occupy a frame
+    // ordinal but never become a source row, so they must not shift later
+    // representatives. A resume continues from the committed locator, which is
+    // the batch holding the checkpoint row (or the count so far at a boundary).
+    std::uint64_t batch_locator = cat.ingest_point ? cat.ingest_point->batch_locator : 0;
     while (const auto batch = reader.next()) {
         if (skip != 0 && skip >= batch->size()) {
             throw std::runtime_error("checkpoint skip lies outside input batch");
@@ -97,6 +102,12 @@ void ingest(Execution& execution)
         const KeyProjection keys(cat.plan.keys(), *batch);
         const BatchMeasures values(cat.plan, *batch);
         const auto rows_before = frontier - skip;
+        // The current batch occupies this locator; advance only after it is
+        // consumed so a resumed partial batch keeps its committed position.
+        const auto locator = batch_locator;
+        if (batch->size() != 0) {
+            batch_locator = add_count(batch_locator, 1);
+        }
 
         for (auto offset = skip; offset < batch->size();) {
             auto vector = keys.bounded(offset, cat.settings.vector_rows, vector_budget);
@@ -104,9 +115,10 @@ void ingest(Execution& execution)
             cat.metrics.projection_windows = add_count(cat.metrics.projection_windows, 1);
             for (std::size_t index = 0; index < vector.keys.size(); ++index) {
                 auto& key = vector.keys[index];
-                if (table.add(key, values, offset + index) == Admission::full) {
-                    flush_table({frame, rows_before, static_cast<std::uint32_t>(offset + index)});
-                    if (table.add(key, values, offset + index) == Admission::full) {
+                const Origin origin{locator, offset + index};
+                if (table.add(key, values, offset + index, origin) == Admission::full) {
+                    flush_table({frame, rows_before, static_cast<std::uint32_t>(offset + index), locator});
+                    if (table.add(key, values, offset + index, origin) == Admission::full) {
                         throw std::logic_error("empty group table failed to admit one row");
                     }
                 }
@@ -121,7 +133,7 @@ void ingest(Execution& execution)
     if (skip != 0) {
         throw std::runtime_error("checkpoint skip lies after final batch");
     }
-    const IngestPoint end{frame, frontier, 0};
+    const IngestPoint end{frame, frontier, 0, batch_locator};
 
     if (cat.runs.empty()) {
         auto rows = table.drain_sorted();
