@@ -36,6 +36,8 @@ std::size_t GroupTable::locate(const Key& key, std::size_t hash) const
 
 void GroupTable::rehash(std::size_t count)
 {
+    // Slot positions change during rehash; the cached index must not survive it.
+    clear_hot();
     std::vector<Slot> next(count);
     for (auto& slot : slots_) {
         if (!slot.row) {
@@ -50,6 +52,11 @@ void GroupTable::rehash(std::size_t count)
     slots_.swap(next);
 }
 
+void GroupTable::clear_hot() noexcept
+{
+    hot_ = HotSlot{};
+}
+
 std::uint64_t GroupTable::bytes_for(const Key& key) const
 {
     // Charge the entire string capacity, including small-string storage.
@@ -58,12 +65,27 @@ std::uint64_t GroupTable::bytes_for(const Key& key) const
 
 Admission GroupTable::add(Key& key, const BatchMeasures& measures, std::size_t row)
 {
+    // Hot-repeat fast path. A stream dominated by one key (the common skew
+    // case) otherwise pays a full open-addressed probe for every row. The cache
+    // only serves a key whose group is already resident at the cached slot;
+    // sparse new keys and any cache mismatch fall through to the real lookup,
+    // including the full capacity and spill budget check below.
+    if (hot_.live && hot_.index < slots_.size()) {
+        Slot& cached = slots_[hot_.index];
+        if (cached.row && cached.row->key == key) {
+            measures.add(cached.row->partial, row);
+            usage_.hot_hits = add_count(usage_.hot_hits, 1);
+            return Admission::added;
+        }
+    }
+
     usage_.probes = add_count(usage_.probes, 1);
     const auto hash = KeyHash{}(key);
     if (!slots_.empty()) {
         const auto index = locate(key, hash);
         if (slots_[index].row) {
             measures.add(slots_[index].row->partial, row);
+            hot_ = {index, true};
             return Admission::added;
         }
     }
@@ -94,6 +116,7 @@ Admission GroupTable::add(Key& key, const BatchMeasures& measures, std::size_t r
     slots_[position] = {hash, PartialRow{std::move(key), std::move(partial)}};
     ++entries_;
     payload_bytes_ = payload;
+    hot_ = {position, true};
     usage_.peak = std::max(usage_.peak, peak);
     if (peak > budget_) {
         usage_.oversize = add_count(usage_.oversize, 1);
@@ -116,6 +139,10 @@ std::vector<PartialRow> GroupTable::drain_sorted()
     std::vector<Slot>().swap(slots_);
     entries_ = 0;
     payload_bytes_ = 0;
+    // The table generation is gone: the hot slot references freed storage and
+    // must not be reused by rows processed after this clear (same batch flush
+    // continuation or a later drain cycle).
+    clear_hot();
     std::ranges::sort(result, {}, &PartialRow::key);
     return result;
 }

@@ -389,6 +389,386 @@ void oracle_suite()
         require(expected.str() == exported(workspace), "independent ordered oracle");
     }
 }
+
+struct HotFixture {
+    Schema schema;
+    Plan plan;
+    std::vector<std::array<Cell, 3>> rows;
+    std::vector<std::string> key_bytes;
+    std::string expected_tsv;
+    std::uint64_t expected_probes = 0;
+    std::uint64_t row_count = 0;
+
+    HotFixture(Schema schema_value, Plan plan_value)
+        : schema(std::move(schema_value)), plan(std::move(plan_value))
+    {
+    }
+};
+
+std::string hot_format_tsv(const Plan& plan, std::span<const PartialRow> rows)
+{
+    std::ostringstream out;
+    bool first = true;
+    for (const auto field : plan.keys().fields()) {
+        if (!first) {
+            out << '\t';
+        }
+        first = false;
+        out << plan.schema().at(field).name;
+    }
+    for (const auto& output : plan.outputs()) {
+        out << '\t' << output.name;
+    }
+    out << '\n';
+    for (const auto& row : rows) {
+        for (const auto& cell : plan.keys().decode(row.key)) {
+            out << cell_text(cell) << '\t';
+        }
+        const auto values = finalize(plan, row.partial);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            if (index != 0) {
+                out << '\t';
+            }
+            out << value_text(values[index]);
+        }
+        out << '\n';
+    }
+    return out.str();
+}
+
+// Deterministic skew workload: a dominant repeated hot composite key, sparse
+// brand-new keys interleaved with it, NULL key cells, and sums wide enough to
+// exceed int64. The oracle is an independent ordered map over encoded keys.
+HotFixture make_hot_fixture(std::size_t count)
+{
+    Schema schema({{"k", Type::text}, {"bucket", Type::integer}, {"v", Type::integer}});
+    const std::array groups{std::string("k"), std::string("bucket")};
+    const std::array expressions{std::string("rows=count"), std::string("valid=count:v"),
+        std::string("s=sum:v"), std::string("a=avg:v")};
+    Plan plan = Plan::bind(schema, groups, expressions);
+    HotFixture fixture(std::move(schema), std::move(plan));
+    const KeyLayout& layout = fixture.plan.keys();
+
+    struct Reference {
+        std::uint64_t rows = 0;
+        std::uint64_t valid = 0;
+        Wide sum = 0;
+    };
+    std::map<std::string, Reference> oracle;
+    std::optional<std::string> previous_key;
+
+    fixture.rows.reserve(count);
+    fixture.key_bytes.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        Cell key = std::string("hot");
+        Cell bucket = std::int64_t(7);
+        if (i % 23 == 0) {
+            // Sparse, distinct new key every occurrence: must pay the full
+            // lookup and the real capacity/budget admission check.
+            key = std::string("new-") + std::to_string(i);
+            bucket = std::int64_t(static_cast<int>(i % 5) - 2);
+        } else if (i % 29 == 0) {
+            key = std::monostate{};
+            bucket = std::int64_t(1);
+        } else if (i % 31 == 0) {
+            key = std::string("null-bucket");
+            bucket = std::monostate{};
+        } else if (i % 47 == 0) {
+            key = std::string("wide-") + std::string(512, 'z') + std::to_string(i % 5);
+            bucket = std::int64_t(9);
+        } else if (i % 7 == 0) {
+            key = std::string("cold-") + std::to_string(i % 13);
+            bucket = std::int64_t(static_cast<int>(i % 3));
+        }
+        Cell value;
+        if (i % 11 == 0) {
+            value = std::monostate{};
+        } else if (i % 3 == 0) {
+            value = hi;
+        } else if (i % 5 == 0) {
+            value = lo;
+        } else {
+            value = std::int64_t(static_cast<int>(i % 97) - 48);
+        }
+        const std::array<Cell, 3> row{key, bucket, value};
+        fixture.rows.push_back(row);
+
+        const Key encoded = layout.encode(std::array<Cell, 2>{key, bucket});
+        fixture.key_bytes.push_back(encoded.bytes);
+
+        Reference& reference = oracle[encoded.bytes];
+        ++reference.rows;
+        if (const auto* integer = std::get_if<std::int64_t>(&value)) {
+            ++reference.valid;
+            reference.sum += static_cast<Wide>(*integer);
+        }
+
+        // The one-entry hot cache probes exactly on each adjacent key run.
+        if (!previous_key || *previous_key != encoded.bytes) {
+            ++fixture.expected_probes;
+            previous_key = encoded.bytes;
+        }
+    }
+    fixture.row_count = count;
+    bool has_wide_sum = false;
+    bool has_null_only_group = false;
+    for (const auto& entry : oracle) {
+        const Reference& reference = entry.second;
+        if (reference.sum > static_cast<Wide>(std::numeric_limits<std::int64_t>::max()) ||
+            reference.sum < static_cast<Wide>(std::numeric_limits<std::int64_t>::min())) {
+            has_wide_sum = true;
+        }
+        if (reference.rows > 0 && reference.valid == 0) {
+            has_null_only_group = true;
+        }
+    }
+    require(has_wide_sum, "fixture must contain a wide 128-bit sum");
+    require(has_null_only_group, "fixture must contain a NULL-only measure group");
+
+    std::vector<PartialRow> oracle_rows;
+    oracle_rows.reserve(oracle.size());
+    for (auto& [bytes, reference] : oracle) {
+        Partial partial(fixture.plan);
+        partial.rows = reference.rows;
+        partial.measures.front() = Measure{reference.valid, reference.sum};
+        oracle_rows.push_back(PartialRow{Key{bytes}, std::move(partial)});
+    }
+    fixture.expected_tsv = hot_format_tsv(fixture.plan, oracle_rows);
+    return fixture;
+}
+
+void hotkey_suite()
+{
+    const HotFixture fixture = make_hot_fixture(360);
+
+    // 1) Direct table: exact probe count against the adjacent-run model and
+    //    exact NULL/wide aggregation against the independent oracle.
+    Batch batch(fixture.schema);
+    for (const auto& row : fixture.rows) {
+        batch.append(row);
+    }
+    const BatchMeasures measures(fixture.plan, batch);
+    auto keys = KeyProjection(fixture.plan.keys(), batch).encode(0, batch.size());
+    require(keys.size() == fixture.key_bytes.size(), "hot fixture projection row count");
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        require(keys[i].bytes == fixture.key_bytes[i], "projection matches oracle encoding");
+    }
+
+    GroupTable table(fixture.plan, 256ULL << 20);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        require(table.add(keys[i], measures, i) == Admission::added, "generous-budget admission");
+    }
+    const TableUsage usage = table.usage();
+    require(usage.probes == fixture.expected_probes,
+        ("hot probes=" + std::to_string(usage.probes) + " expected=" +
+         std::to_string(fixture.expected_probes)).c_str());
+    require(usage.hot_hits == fixture.row_count - fixture.expected_probes, "hot hit accounting");
+    require(usage.probes + usage.hot_hits == fixture.row_count, "every add is probe or hot hit");
+    require(usage.oversize == 0, "no oversize under generous budget");
+    require(usage.probes < fixture.row_count, "hot cache removes every adjacent repeat probe");
+    require(usage.hot_hits > fixture.row_count / 3, "hot majority yields many cache hits");
+    const std::vector<PartialRow> rows = table.drain_sorted();
+    require(table.empty(), "drain empties the table");
+    require(hot_format_tsv(fixture.plan, rows) == fixture.expected_tsv,
+        "exact NULL and wide-sum aggregation through hot fast path");
+
+    // 2) Table cleared mid-batch, then the same batch continues on the same
+    //    GroupTable instance: the hot cache must be invalidated and group state
+    //    must not carry from the drained table generation.
+    {
+        const Schema schema({{"k", Type::text}, {"v", Type::integer}});
+        const std::array groups{std::string("k")};
+        const std::array expressions{std::string("n=count"), std::string("valid=count:v"),
+            std::string("s=sum:v")};
+        const Plan plan = Plan::bind(schema, groups, expressions);
+        Batch small(schema);
+        const std::array sequence{
+            std::string("h"), std::string("h"), std::string("h"),
+            std::string("h"), std::string("h"), std::string("n"),
+            std::string("h"), std::string("h"), std::string("n"), std::string("n")};
+        for (const auto& key : sequence) {
+            small.append(std::array<Cell, 2>{Cell{key}, std::int64_t(1)});
+        }
+        const BatchMeasures small_measures(plan, small);
+        auto small_keys = KeyProjection(plan.keys(), small).encode(0, small.size());
+        const Key h_key = plan.keys().encode(std::array<Cell, 1>{std::string("h")});
+        const Key n_key = plan.keys().encode(std::array<Cell, 1>{std::string("n")});
+        GroupTable cleared(plan, 1ULL << 20);
+
+        for (std::size_t i = 0; i < 3; ++i) {
+            require(cleared.add(small_keys[i], small_measures, i) == Admission::added,
+                "pre-clear hot rows");
+        }
+        std::vector<PartialRow> first = cleared.drain_sorted();
+        require(first.size() == 1 && first[0].key.bytes == h_key.bytes,
+            "first generation holds only the hot group");
+        require(first[0].partial.rows == 3 && first[0].partial.measures[0].count == 3 &&
+            wide_text(first[0].partial.measures[0].sum) == "3", "pre-clear hot aggregate");
+        const TableUsage before_clear = cleared.usage();
+        require(before_clear.probes == 1 && before_clear.hot_hits == 2, "pre-clear probe counts");
+
+        const std::array post{std::size_t{3}, std::size_t{4}, std::size_t{5}, std::size_t{6},
+            std::size_t{7}, std::size_t{8}, std::size_t{9}};
+        for (const auto index : post) {
+            require(cleared.add(small_keys[index], small_measures, index) != Admission::full,
+                "post-clear admission");
+        }
+        const TableUsage after_continue = cleared.usage();
+        // Row 3 is the first hot row after the clear: the reset cache forces a
+        // real probe; the rest follow the adjacent-run model.
+        require(after_continue.probes == 5 && after_continue.hot_hits == 5,
+            "clear invalidates hot cache and keeps cumulative accounting");
+        require(after_continue.probes + after_continue.hot_hits == sequence.size(),
+            "clear-continue add accounting");
+
+        std::vector<PartialRow> second = cleared.drain_sorted();
+        require(second.size() == 2, "post-clear generation has hot and new groups");
+        require(second[0].key.bytes == h_key.bytes && second[0].partial.rows == 4 &&
+            second[0].partial.measures[0].count == 4 &&
+            wide_text(second[0].partial.measures[0].sum) == "4", "post-clear hot restarts clean");
+        require(second[1].key.bytes == n_key.bytes && second[1].partial.rows == 3 &&
+            second[1].partial.measures[0].count == 3 &&
+            wide_text(second[1].partial.measures[0].sum) == "3", "sparse new group intact");
+
+        Partial hot_total(plan);
+        merge_partial(hot_total, first[0].partial, plan);
+        merge_partial(hot_total, second[0].partial, plan);
+        require(hot_total.rows == 7 && hot_total.measures[0].count == 7 &&
+            wide_text(hot_total.measures[0].sum) == "7", "hot group merges across the clear");
+        Partial new_total(plan);
+        merge_partial(new_total, second[1].partial, plan);
+        require(new_total.rows == 3 && wide_text(new_total.measures[0].sum) == "3",
+            "new group total exact after clear");
+    }
+
+    // 3) Tiny budget with repeated real spills inside one run: every Full drains
+    //    the table and retries the row on the fresh table, exactly like ingest.
+    //    Merging all spilled generations must reproduce the oracle exactly and
+    //    the probe/hit accounting must stay consistent.
+    {
+        GroupTable spill_table(fixture.plan, 4096);
+        auto spill_keys = KeyProjection(fixture.plan.keys(), batch).encode(0, batch.size());
+        std::map<std::string, Partial> merged;
+        std::uint64_t calls = 0;
+        std::uint64_t spills = 0;
+        for (std::size_t i = 0; i < spill_keys.size(); ++i) {
+            ++calls;
+            Admission admission = spill_table.add(spill_keys[i], measures, i);
+            if (admission == Admission::full) {
+                std::vector<PartialRow> drained = spill_table.drain_sorted();
+                for (auto& row : drained) {
+                    auto slot = merged.try_emplace(row.key.bytes, Partial(fixture.plan));
+                    merge_partial(slot.first->second, row.partial, fixture.plan);
+                }
+                ++spills;
+                admission = spill_table.add(spill_keys[i], measures, i);
+                ++calls;
+                require(admission != Admission::full, "retried row admitted on empty table");
+            }
+        }
+        for (auto& row : spill_table.drain_sorted()) {
+            auto slot = merged.try_emplace(row.key.bytes, Partial(fixture.plan));
+            merge_partial(slot.first->second, row.partial, fixture.plan);
+        }
+        const TableUsage spill_usage = spill_table.usage();
+        require(spills > 0, "tiny budget must force real capacity-driven spills");
+        require(spill_usage.probes + spill_usage.hot_hits == calls, "spill drive probe accounting");
+        require(spill_usage.hot_hits > 0 && spill_usage.probes < calls,
+            "hot cache still removes probes while spilling");
+        std::vector<PartialRow> merged_rows;
+        merged_rows.reserve(merged.size());
+        for (auto& [bytes, partial] : merged) {
+            merged_rows.push_back(PartialRow{Key{bytes}, std::move(partial)});
+        }
+        require(hot_format_tsv(fixture.plan, merged_rows) == fixture.expected_tsv,
+            "repeated clear-and-continue keeps exact NULL/wide aggregation");
+    }
+
+    // 4) End to end on disk: generous budget (in-memory path) pins the exact
+    //    probe count; tiny budget exercises repeated clears; an injected fault
+    //    at the first in-batch ingest commit followed by resume must publish the
+    //    identical oracle result and digest, with no state from the old table.
+    {
+        TempDir temp;
+        const fs::path data = temp.path / "hot.fqbatch";
+        {
+            BatchWriter writer(data, fixture.schema);
+            constexpr std::size_t chunk_rows = 13;
+            for (std::size_t begin = 0; begin < fixture.rows.size(); begin += chunk_rows) {
+                Batch chunk(fixture.schema);
+                const std::size_t end = std::min(fixture.rows.size(), begin + chunk_rows);
+                for (std::size_t i = begin; i < end; ++i) {
+                    chunk.append(fixture.rows[i]);
+                }
+                writer.append(chunk);
+            }
+            static_cast<void>(writer.finish());
+        }
+
+        const Settings memory_settings{1 << 20, 4, 2, 64};
+        const Catalogue memory = start({temp.path / "memory", data, fixture.plan, memory_settings});
+        require(memory.runs.empty() && memory.final.has_value(), "generous budget uses memory path");
+        std::ostringstream memory_output;
+        static_cast<void>(export_workspace(temp.path / "memory", memory_output));
+        require(memory_output.str() == fixture.expected_tsv, "on-disk memory matches oracle TSV");
+        require(memory.metrics.table_probes == fixture.expected_probes,
+            ("end-to-end table_probes=" + std::to_string(memory.metrics.table_probes) +
+             " expected=" + std::to_string(fixture.expected_probes)).c_str());
+
+        const Settings external_settings{4096, 4, 2, 8};
+        const Catalogue external =
+            start({temp.path / "external", data, fixture.plan, external_settings});
+        std::ostringstream external_output;
+        static_cast<void>(export_workspace(temp.path / "external", external_output));
+        require(external_output.str() == fixture.expected_tsv,
+            "on-disk external repeated-clear matches oracle TSV");
+        require(external.final->digest == memory.final->digest,
+            "result digest is independent of table budget");
+        require(external.metrics.flushes > 1, "external run performs multiple ingest flushes");
+
+        const fs::path fault_workspace = temp.path / "fault";
+        bool interrupted = false;
+        try {
+            static_cast<void>(start({fault_workspace, data, fixture.plan, external_settings},
+                [](const FaultContext& context) {
+                    if (context.event == Event::after_ingest_commit &&
+                        context.occurrence == 1) {
+                        throw std::runtime_error("hotkey in-batch checkpoint fault");
+                    }
+                }));
+        } catch (const std::runtime_error& error) {
+            interrupted = std::string_view(error.what()) == "hotkey in-batch checkpoint fault";
+        }
+        require(interrupted, "in-batch checkpoint fault propagated");
+        const Catalogue committed = read_catalogue(fault_workspace);
+        require(committed.phase == Phase::ingest && committed.ingest_point.has_value(),
+            "in-batch ingest checkpoint is committed");
+        require(committed.ingest_point->rows_in_batch < 13,
+            "checkpoint frontier lies inside the packed batch");
+        require(!committed.runs.empty(), "checkpoint commits source runs with the frontier");
+
+        const Catalogue resumed = resume(fault_workspace);
+        require(resumed.phase == Phase::complete && resumed.final.has_value(),
+            "resume from in-batch checkpoint completes");
+        std::ostringstream fault_output;
+        static_cast<void>(export_workspace(fault_workspace, fault_output));
+        require(fault_output.str() == fixture.expected_tsv,
+            "resume after in-batch checkpoint matches oracle TSV");
+        require(resumed.final->digest == memory.final->digest,
+            "resumed result digest matches the uninterrupted run");
+        // The checkpoint is committed at a drain boundary: the fresh table in the
+        // resumed process reproduces the same suffix generations, so the total
+        // probe count across the interrupted + resumed runs equals the count of
+        // the uninterrupted tiny-budget run on the same data.
+        require(resumed.metrics.table_probes == external.metrics.table_probes,
+            "checkpoint recovery reproduces the exact probe count");
+        const Catalogue resumed_again = resume(fault_workspace);
+        require(resumed_again.final == resumed.final, "repeat resume keeps the published result");
+        std::ostringstream again_output;
+        static_cast<void>(export_workspace(fault_workspace, again_output));
+        require(again_output.str() == fixture.expected_tsv, "repeat resume export stays exact");
+    }
+}
 }
 
 int main(int argc, char** argv)
@@ -396,7 +776,8 @@ int main(int argc, char** argv)
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite},
+            {"hotkey", hotkey_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }

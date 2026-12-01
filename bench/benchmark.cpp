@@ -65,6 +65,7 @@ int main(int argc, char** argv)
             std::cout << label << " ms=" << std::fixed << std::setprecision(2) << elapsed.count()
                 << " rows_per_second=" << rows * 1000.0 / elapsed.count()
                 << " table_peak=" << result.metrics.table_peak
+                << " table_probes=" << result.metrics.table_probes
                 << " runs=" << result.runs.size()
                 << " passes=" << result.metrics.passes
                 << " runs_read=" << result.metrics.merge.input_bytes
