@@ -3,6 +3,7 @@
 #include "column/text.hpp"
 #include "keys/project.hpp"
 #include "schedule/engine.hpp"
+#include "spill/partition.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -192,7 +194,7 @@ void spill_suite()
     const auto key = plan.keys().encode(std::array<Cell, 2>{std::string("abc"), std::int64_t(-1)});
     const auto path1 = temp.path / "left.fqspill";
     const auto path2 = temp.path / "right.fqspill";
-    const auto domain = RunDomain{partition_of(key, 4), 4};
+    const auto domain = RunDomain{partition_of(key, 4), 4, {}};
     RunWriter left(path1, plan, domain);
     RunWriter right(path2, plan, domain);
     Partial stats(plan);
@@ -211,6 +213,7 @@ void spill_suite()
     // Seal a normal v1 frame using a different partition header without a production RunWriter.
     const auto swapped = temp.path / "swapped.fqspill";
     Encoder header;
+    header.u8(domain_flat);
     header.u32((domain.partition + 1) % domain.partitions);
     header.u32(domain.partitions);
     header.u64(plan.keys().fingerprint());
@@ -224,7 +227,7 @@ void spill_suite()
     rejects([&] {
         RunReader reader(swapped);
         static_cast<void>(reader.next());
-    }, "wrong partition");
+    }, "outside its partition domain");
 
     fs::resize_file(path2, fs::file_size(path2) - 7);
     rejects([&] {
@@ -379,8 +382,8 @@ void oracle_suite()
         expected << '\n';
     }
     constexpr std::array settings{
-        Settings{262144, 1, 16, 15}, Settings{660, 7, 2, 31},
-        Settings{900, 31, 3, 64}, Settings{230, 2, 4, 1}
+        Settings{262144, 1, 16, 15, 0}, Settings{660, 7, 2, 31, 0},
+        Settings{900, 31, 3, 64, 0}, Settings{230, 2, 4, 1, 0}
     };
     for (std::size_t index = 0; index < settings.size(); ++index) {
         const auto workspace = temp.path / ("ref" + std::to_string(index));
@@ -391,12 +394,236 @@ void oracle_suite()
 }
 }
 
+struct SkewFixture {
+    fs::path path;
+    Schema schema;
+    Plan plan;
+    std::uint64_t distinct = 0;
+    std::uint64_t rows = 0;
+};
+
+SkewFixture write_skew_fixture(const fs::path& dir, std::string_view tag,
+                               std::uint64_t distinct, std::uint64_t copies)
+{
+    const Schema schema({{"k", Type::text}, {"v", Type::integer}});
+    const std::array group{std::string("k")};
+    const std::array expressions{std::string("n=count"), std::string("s=sum:v")};
+    const auto plan = Plan::bind(schema, group, expressions);
+    const auto path = dir / (std::string("skew-") + std::string(tag) + ".fqbatch");
+    BatchWriter writer(path, schema);
+    Batch batch(schema);
+    std::uint64_t rows = 0;
+    for (std::uint64_t group_index = 0; group_index < distinct; ++group_index) {
+        const auto key = "g" + std::to_string(group_index);
+        // One key carries a dominant share of the rows: the super-wide partition case.
+        const auto repeats = group_index == 0 ? copies : 1;
+        for (std::uint64_t copy = 0; copy < repeats; ++copy) {
+            batch.append(std::array<Cell, 2>{key, static_cast<std::int64_t>(group_index + 1)});
+            ++rows;
+            if (batch.size() == 97) {
+                writer.append(batch);
+                batch = Batch(schema);
+            }
+        }
+    }
+    if (batch.size() != 0) {
+        writer.append(batch);
+    }
+    static_cast<void>(writer.finish());
+    return {path, schema, plan, distinct, rows};
+}
+
+void subdivide_suite()
+{
+    TempDir temp;
+
+    // Salted routing is deterministic per salt and the root salt keeps its contract.
+    const auto schema = fixture_schema();
+    const auto plan = fixture_plan(schema);
+    const auto a = plan.keys().encode(std::array<Cell, 2>{std::string("alpha"), std::int64_t(1)});
+    const auto b = plan.keys().encode(std::array<Cell, 2>{std::string("beta"), std::int64_t(2)});
+    for (std::uint32_t fanout = 2; fanout <= 32; ++fanout) {
+        for (std::uint32_t salt = 0; salt < 4; ++salt) {
+            require(subpartition_of(a, fanout, salt) < fanout &&
+                    subpartition_of(b, fanout, salt) < fanout, "salted routing stays in range");
+            require(subpartition_of(a, fanout, salt) == subpartition_of(a, fanout, salt),
+                    "salted routing is deterministic");
+        }
+        require(subpartition_of(a, fanout, 0) == partition_of(a, fanout),
+                "root salt reproduces ingest routing");
+    }
+    require(subpartition_of(a, 7, 1) != subpartition_of(a, 7, 2) ||
+            subpartition_of(a, 7, 1) != subpartition_of(a, 7, 3),
+            "alternate salts change routing");
+
+    // Tree domain membership: root, hash levels and range levels compose conjunctively.
+    const auto root_partition = partition_of(a, 4);
+    RunDomain root{root_partition, 4, {}};
+    require(domain_contains(root, a), "root domain contains its key");
+    {
+        const auto other = root_partition == 0 ? RunDomain{1, 4, {}} : RunDomain{0, 4, {}};
+        require(!domain_contains(other, a), "sibling root domain excludes the key");
+    }
+    TreeLevel hash_level{subpartition_of(a, 3, 2), 3, 2, level_hash, {}, {}};
+    const auto hashed = child_domain(root, hash_level);
+    require(domain_contains(hashed, a) && hashed.tree.size() == 1, "hash child contains its key");
+    TreeLevel wrong_hash{hash_level.partition == 0 ? 1u : hash_level.partition - 1,
+                         3, 2, level_hash, {}, {}};
+    require(!domain_contains(child_domain(root, wrong_hash), a), "hash child rejects foreign key");
+    // Range levels order keys inside their parent; use a fresh root so only the
+    // range level decides membership. Select three ordered keys in one root slot.
+    std::vector<Key> ordered;
+    std::uint32_t anchor = no_partition;
+    for (std::uint32_t suffix = 0; anchor == no_partition ||
+         (ordered.size() < 3 && suffix < 100000); ++suffix) {
+        auto candidate = plan.keys().encode(std::array<Cell, 2>{
+            "r" + std::to_string(suffix), std::int64_t(0)});
+        const auto slot = partition_of(candidate, 8);
+        if (anchor == no_partition) {
+            anchor = slot;
+        }
+        if (slot == anchor) {
+            ordered.push_back(std::move(candidate));
+        }
+    }
+    std::ranges::sort(ordered, {}, &Key::bytes);
+    require(ordered.size() == 3 && ordered[0] < ordered[1] && ordered[1] < ordered[2],
+            "found three ordered keys sharing one root partition");
+    require(ordered.size() == 3, "found three ordered keys sharing one root partition");
+    const auto range_parent = RunDomain{partition_of(ordered.front(), 8), 8, {}};
+    const auto& below = ordered[0];
+    const auto& bound = ordered[1];
+    const auto& above = ordered[2];
+    require(domain_contains(range_parent, below) && domain_contains(range_parent, bound) &&
+            domain_contains(range_parent, above), "range fixtures share one root partition");
+    TreeLevel upper_piece{1, 2, 0, level_range, bound.bytes, {}};
+    const auto upper = child_domain(range_parent, upper_piece);
+    require(!domain_contains(upper, below) && domain_contains(upper, bound) &&
+            domain_contains(upper, above), "range lower bound is inclusive and order-based");
+    TreeLevel lower_piece{0, 2, 0, level_range, {}, bound.bytes};
+    const auto lower = child_domain(range_parent, lower_piece);
+    require(domain_contains(lower, below) && !domain_contains(lower, bound) &&
+            !domain_contains(lower, above), "range piece zero owns keys below the first bound");
+    rejects([&] { static_cast<void>(child_domain(RunDomain{no_partition, 4, {}}, hash_level)); },
+            "subdivide a global");
+
+    // Range split arithmetic covers every piece, stays monotonic and never empties a piece.
+    for (std::uint64_t groups : {std::uint64_t(2), std::uint64_t(3), std::uint64_t(7),
+                                 std::uint64_t(100), std::uint64_t(257)}) {
+        const std::uint32_t pieces = groups > 8 ? 8u : static_cast<std::uint32_t>(groups);
+        std::vector<std::uint64_t> counts(pieces, 0);
+        std::uint32_t previous = 0;
+        for (std::uint64_t index = 0; index < groups; ++index) {
+            const auto piece = range_piece(index, groups, pieces);
+            require(piece >= previous && piece < pieces, "range pieces are monotonic and in range");
+            previous = piece;
+            ++counts[piece];
+        }
+        for (std::uint32_t piece = 0; piece < pieces; ++piece) {
+            require(counts[piece] > 0, "every range piece receives a group");
+        }
+    }
+    rejects([&] { static_cast<void>(range_piece(0, 1, 2)); }, "range split request");
+
+    // A range-level tree domain round-trips through the real spill writer/reader,
+    // including rejection of a key that falls outside its interval.
+    {
+        const auto lower_domain = child_domain(range_parent, lower_piece);
+        const auto range_path = temp.path / "range-leaf.fqspill";
+        Partial stats(plan);
+        stats.rows = 2;
+        stats.measures.front() = {2, 9};
+        RunWriter writer(range_path, plan, lower_domain);
+        writer.append({below, stats});
+        const auto range_info = writer.finish();
+        require(range_info.domain.tree.size() == 1 &&
+                range_info.domain.tree.front().kind == level_range, "range domain is registered");
+        RunReader reader(range_path, &plan, range_info);
+        require(reader.next()->key == below && !reader.next(), "range leaf reads its one group");
+        RunWriter foreign(range_path.string() + ".bad", plan, lower_domain);
+        rejects([&] { foreign.append({above, stats}); }, "outside its partition domain");
+    }
+
+    // End-to-end skewed external reduction with an enforced per-leaf group cap.
+    constexpr std::uint64_t distinct = 60;
+    auto skew = write_skew_fixture(temp.path, "wide", distinct, 400);
+    const Settings limited{4096, 4, 2, 8, 5};
+    const auto tree_result = start({temp.path / "tree", skew.path, skew.plan, limited});
+    require(tree_result.metrics.split_tasks > 0 && tree_result.metrics.tree_depth > 0 &&
+            tree_result.metrics.leaf_domains > 1, "skewed partition was subdivided");
+    const Settings plain{4096, 4, 2, 8, 0};
+    const auto flat_result = start({temp.path / "flat", skew.path, skew.plan, plain});
+    require(flat_result.metrics.split_tasks == 0, "group-limit zero keeps flat reduction");
+    require(tree_result.final == flat_result.final &&
+            exported(temp.path / "tree") == exported(temp.path / "flat"),
+            "partition tree preserves the global ordered result");
+
+    // Every terminal leaf obeys the cap except a single-group leaf, and the leaf
+    // key sets reconstruct the whole key space without overlap.
+    const auto catalogue = read_catalogue(temp.path / "tree");
+    std::set<std::string> covered;
+    std::uint64_t leaf_rows = 0;
+    for (const auto& run : catalogue.runs) {
+        RunReader reader((temp.path / "tree") / run.file, &catalogue.plan, run.info);
+        std::optional<Key> previous;
+        std::uint64_t groups = 0;
+        while (const auto row = reader.next()) {
+            require(!previous || previous.value() < row->key, "leaf groups stay sorted and unique");
+            previous = row->key;
+            require(domain_contains(run.info.domain, row->key), "leaf group matches its domain");
+            require(covered.insert(row->key.bytes).second, "leaf domains are mutually exclusive");
+            leaf_rows = add_count(leaf_rows, row->partial.rows);
+            ++groups;
+        }
+        require(groups == run.info.frames.records, "reader group count matches registration");
+        require(groups <= limited.group_limit || groups == 1, "leaf group cap with single-group exception");
+    }
+    require(covered.size() == distinct && leaf_rows == skew.rows,
+            "leaf domains are complete over every logical group's partial state");
+
+    // A lone super-wide key always finishes: the table admits one oversize group
+    // for forward progress, and the reduce-side single-group guard (exercised by
+    // the one-group leaves below) never attempts an empty split.
+    auto alone = write_skew_fixture(temp.path, "alone", 1, 500);
+    const auto hot = start({temp.path / "hot", alone.path, alone.plan, {200, 2, 2, 4, 1}});
+    require(hot.final->records == 1 && hot.metrics.split_tasks == 0,
+            "a single wide key terminates without an infinite split");
+
+    // Three groups with two partitions force a shared root; a one-group cap must
+    // subdivide it until every leaf holds a single group.
+    auto triple = write_skew_fixture(temp.path, "triple", 3, 60);
+    const auto split_triple = start({temp.path / "triple", triple.path, triple.plan, {200, 2, 2, 4, 1}});
+    require(split_triple.metrics.flushes > 0 && split_triple.metrics.split_tasks > 0 &&
+            split_triple.metrics.leaf_domains >= 3 && split_triple.final->records == 3,
+            "distinct groups separate down to the one-group cap");
+
+    // Resume after an interrupted tree reduction still yields the same publication.
+    const auto interrupted_dir = temp.path / ("interrupted-" + std::to_string(distinct));
+    rejects([&] {
+        static_cast<void>(start({interrupted_dir, skew.path, skew.plan, limited},
+            [](const FaultContext& context) {
+                if (context.event == Event::after_merge_write && context.occurrence == 1) {
+                    throw std::runtime_error("cancelled reduction write");
+                }
+            }));
+    }, "cancelled reduction write");
+    const auto recovered = resume(interrupted_dir);
+    require(recovered.final == tree_result.final &&
+            exported(interrupted_dir) == exported(temp.path / "tree"),
+            "resume rebuilds the same partition-tree result");
+
+    rejects([&] {
+        static_cast<void>(start({temp.path / "bad", skew.path, skew.plan, {1024, 1, 2, 4, 3}}));
+    }, "at least two partitions");
+}
+
 int main(int argc, char** argv)
 {
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite},
+            {"subdivide", subdivide_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }

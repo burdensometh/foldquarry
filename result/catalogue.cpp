@@ -38,6 +38,10 @@ void put_metrics(Encoder& out, const Metrics& metrics)
     out.u64(metrics.passes);
     out.u64(metrics.merge_peak_estimate);
     out.u64(metrics.wide_merge_tasks);
+    out.u64(metrics.split_tasks);
+    out.u64(metrics.split_bytes);
+    out.u64(metrics.tree_depth);
+    out.u64(metrics.leaf_domains);
     out.u64(metrics.merge.read_groups);
     out.u64(metrics.merge.written_groups);
     out.u64(metrics.merge.combined_groups);
@@ -64,6 +68,10 @@ Metrics get_metrics(Decoder& in)
     metrics.passes = in.u64();
     metrics.merge_peak_estimate = in.u64();
     metrics.wide_merge_tasks = in.u64();
+    metrics.split_tasks = in.u64();
+    metrics.split_bytes = in.u64();
+    metrics.tree_depth = in.u64();
+    metrics.leaf_domains = in.u64();
     metrics.merge.read_groups = in.u64();
     metrics.merge.written_groups = in.u64();
     metrics.merge.combined_groups = in.u64();
@@ -106,6 +114,7 @@ std::string catalogue_header(const Catalogue& cat)
     out.u32(cat.settings.partitions);
     out.u32(cat.settings.fan_in);
     out.u32(cat.settings.vector_rows);
+    out.u32(cat.settings.group_limit);
     out.u64(cat.input.bytes);
     out.u64(cat.input.digest);
     out.u8(static_cast<std::uint8_t>(cat.phase));
@@ -123,7 +132,7 @@ Catalogue catalogue_from(std::string_view bytes)
 {
     Decoder in(bytes);
     auto plan = Plan::decode(in.text());
-    const Settings settings{in.u64(), in.u32(), in.u32(), in.u32()};
+    const Settings settings{in.u64(), in.u32(), in.u32(), in.u32(), in.u32()};
     const FileIdentity input{in.u64(), in.u64()};
     Catalogue cat(std::move(plan), settings, input);
     cat.phase = static_cast<Phase>(in.u8());
@@ -141,12 +150,56 @@ Catalogue catalogue_from(std::string_view bytes)
     return cat;
 }
 
+void put_domain(Encoder& out, const RunDomain& domain)
+{
+    out.u32(domain.partition);
+    out.u32(domain.partitions);
+    out.u32(static_cast<std::uint32_t>(domain.tree.size()));
+    for (const auto& level : domain.tree) {
+        out.u32(level.partition);
+        out.u32(level.fanout);
+        out.u32(level.salt);
+        out.u8(level.kind);
+        if (level.kind == level_range) {
+            out.text(level.lower_bound);
+            out.text(level.upper_bound);
+        }
+    }
+}
+
+RunDomain get_domain(Decoder& in)
+{
+    RunDomain domain;
+    domain.partition = in.u32();
+    domain.partitions = in.u32();
+    const auto depth = in.u32();
+    if (depth > max_tree_depth) {
+        throw std::runtime_error("registered tree depth exceeds the limit");
+    }
+    domain.tree.reserve(depth);
+    for (std::uint32_t index = 0; index < depth; ++index) {
+        TreeLevel level;
+        level.partition = in.u32();
+        level.fanout = in.u32();
+        level.salt = in.u32();
+        level.kind = in.u8();
+        if (level.kind == level_range) {
+            level.lower_bound = std::string(in.text(max_record_bytes / 2));
+            level.upper_bound = std::string(in.text(max_record_bytes / 2));
+        } else if (level.kind != level_hash) {
+            throw std::runtime_error("unknown registered tree level kind");
+        }
+        domain.tree.push_back(std::move(level));
+    }
+    validate_domain(domain);
+    return domain;
+}
+
 std::string run_record(const RunRef& run)
 {
     Encoder out;
     out.text(run.file);
-    out.u32(run.info.domain.partition);
-    out.u32(run.info.domain.partitions);
+    put_domain(out, run.info.domain);
     put_summary(out, run.info.frames);
     out.u64(run.info.rows);
     out.u64(run.info.largest_record);
@@ -157,7 +210,7 @@ RunRef run_from(std::string_view bytes)
 {
     Decoder in(bytes);
     std::string name(in.text(120));
-    const RunDomain domain{in.u32(), in.u32()};
+    const auto domain = get_domain(in);
     const auto summary = get_summary(in);
     const auto rows = in.u64();
     const auto largest = in.u64();
@@ -177,6 +230,7 @@ void validate_runs(const Catalogue& cat)
         const auto& info = ref.info;
         validate_domain(info.domain);
         if (!artifact_name(ref.file) || !registered.insert(ref.file).second ||
+            info.domain.tree_domain() ||
             info.domain.partition == no_partition || info.domain.partitions != cat.settings.partitions ||
             info.rows == 0 || info.frames.records == 0 || info.frames.records > info.rows ||
             info.frames.bytes == 0 || info.largest_record == 0 ||
@@ -220,6 +274,14 @@ void validate_execution_metrics(const Catalogue& catalogue)
     if (metrics.passes > metrics.merge_tasks || metrics.wide_merge_tasks > metrics.merge_tasks) {
         throw std::runtime_error("merge passes and resource exceptions exceed total tasks");
     }
+    if ((metrics.split_tasks > 0) != (metrics.split_bytes > 0) ||
+        (metrics.split_tasks > 0) != (metrics.tree_depth > 0) ||
+        metrics.tree_depth > max_tree_depth) {
+        throw std::runtime_error("partition tree accounting is inconsistent");
+    }
+    if (catalogue.final && !catalogue.runs.empty() && metrics.leaf_domains == 0) {
+        throw std::runtime_error("external reduction produced no terminal leaf domains");
+    }
     if ((metrics.merge_tasks > 0) != (merge.max_open_runs > 0) ||
         (merge.max_open_runs > 0) != (metrics.merge_peak_estimate > 0)) {
         throw std::runtime_error("merge tasks and open-run accounting disagree");
@@ -249,12 +311,16 @@ void Settings::validate() const
     if (budget == 0 || budget > max_budget) {
         throw std::invalid_argument("budget must be between one byte and one TiB");
     }
-    validate_domain({no_partition, partitions});
+    validate_domain(RunDomain{no_partition, partitions, {}});
     if (fan_in < 2 || fan_in > 64) {
         throw std::invalid_argument("fan-in must be between 2 and 64");
     }
     if (vector_rows == 0 || vector_rows > 1024) {
         throw std::invalid_argument("vector rows must be between 1 and 1024");
+    }
+    if (group_limit != 0 && partitions < 2) {
+        throw std::invalid_argument(
+            "group-limit subdivision needs at least two partitions to separate distinct groups");
     }
 }
 

@@ -182,7 +182,7 @@ void unpack(Arguments args, std::ostream& output, std::ostream& errors)
 void run(Arguments args, std::ostream& output, std::ostream& errors)
 {
     const Options opts(args, {"--input", "--work", "--group", "--budget", "--partitions",
-                             "--fan-in", "--vector-rows", "--fault"}, {"--agg"});
+                             "--fan-in", "--vector-rows", "--group-limit", "--fault"}, {"--agg"});
     const auto input = fs::path(opts.require("--input"));
     const auto workspace = fs::path(opts.require("--work"));
     const auto groups = split_groups(opts.require("--group"));
@@ -194,6 +194,7 @@ void run(Arguments args, std::ostream& output, std::ostream& errors)
     settings.partitions = opts.number32("--partitions", settings.partitions);
     settings.fan_in = opts.number32("--fan-in", settings.fan_in);
     settings.vector_rows = opts.number32("--vector-rows", settings.vector_rows);
+    settings.group_limit = opts.number32("--group-limit", settings.group_limit);
     const auto catalogue = start({workspace, input, std::move(plan), settings}, parse_fault(opts, errors));
     print_status(catalogue, output);
 }
@@ -234,7 +235,9 @@ void read_run(Arguments args, std::ostream& output, std::ostream& errors)
     } else {
         errors << info.domain.partition;
     }
-    errors << " partitions=" << info.domain.partitions << " rows=" << info.rows
+    errors << " partitions=" << info.domain.partitions
+        << " depth=" << info.domain.tree.size()
+        << " rows=" << info.rows
         << " largest_record=" << info.largest_record << '\n';
 }
 
@@ -245,6 +248,7 @@ void inspect(Arguments args, std::ostream& output)
     print_status(catalogue, output);
     for (const auto& run : catalogue.runs) {
         output << "registered_run=" << run.file << " partition=" << run.info.domain.partition
+            << " depth=" << run.info.domain.tree.size()
             << " groups=" << run.info.frames.records << " rows=" << run.info.rows
             << " digest=" << hex_digest(run.info.frames.digest) << '\n';
     }
@@ -270,6 +274,7 @@ void print_help(std::ostream& out)
         "  fq unpack --input FILE\n"
         "  fq run --input FILE --work DIR --group FIELD[,FIELD]|- --agg ALIAS=OP[:FIELD] ...\n"
         "         [--budget BYTES] [--partitions N] [--fan-in N] [--vector-rows N]\n"
+        "         [--group-limit N]\n"
         "  fq resume --work DIR\n"
         "  fq inspect --work DIR\n"
         "  fq verify --work DIR\n"

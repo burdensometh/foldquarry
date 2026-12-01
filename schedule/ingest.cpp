@@ -37,7 +37,8 @@ void flush(Execution& execution, std::span<const PartialRow> rows, IngestPoint p
             continue;
         }
         auto name = source_run_name(flush_number, partition);
-        RunWriter writer(execution.workspace / name, cat.plan, {partition, cat.settings.partitions});
+        RunWriter writer(execution.workspace / name, cat.plan,
+                         RunDomain{partition, cat.settings.partitions, {}});
         for (const auto* row : routed) {
             writer.append(*row);
             execution.event(Event::after_source_record, name);

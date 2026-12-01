@@ -53,7 +53,7 @@ int main(int argc, char** argv)
         for (const auto& [label, bytes] : std::array{
                 std::pair{"memory", std::uint64_t(2 << 20)}, std::pair{"external", std::uint64_t(8192)}}) {
             const auto before = std::chrono::steady_clock::now();
-            const auto result = start({work / label, data, plan, {bytes, 8, 4, 64}});
+            const auto result = start({work / label, data, plan, {bytes, 8, 4, 64, 0}});
             const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - before;
             if (previous && previous != result.final) {
                 throw std::runtime_error("high and low budgets produced different results");

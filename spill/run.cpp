@@ -1,17 +1,58 @@
 #include "spill/run.hpp"
 
+#include "keys/key.hpp"
+
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
 namespace fq {
 namespace {
+void put_level(Encoder& out, const TreeLevel& level)
+{
+    out.u32(level.partition);
+    out.u32(level.fanout);
+    out.u32(level.salt);
+    out.u8(level.kind);
+    if (level.kind == level_range) {
+        out.text(level.lower_bound);
+        out.text(level.upper_bound);
+    }
+}
+
+TreeLevel get_level(Decoder& in)
+{
+    TreeLevel level;
+    level.partition = in.u32();
+    level.fanout = in.u32();
+    level.salt = in.u32();
+    level.kind = in.u8();
+    if (level.kind == level_range) {
+        level.lower_bound = std::string(in.text(max_record_bytes / 2));
+        level.upper_bound = std::string(in.text(max_record_bytes / 2));
+    } else if (level.kind != level_hash) {
+        throw std::runtime_error("unknown tree partition level kind");
+    }
+    return level;
+}
+
 std::string make_header(const Plan& plan, RunDomain domain)
 {
     validate_domain(domain);
     Encoder out;
-    out.u32(domain.partition);
-    out.u32(domain.partitions);
+    if (domain.tree_domain()) {
+        out.u8(domain_tree);
+        out.u32(domain.partition);
+        out.u32(domain.partitions);
+        out.u32(static_cast<std::uint32_t>(domain.tree.size()));
+        for (const auto& level : domain.tree) {
+            put_level(out, level);
+        }
+    } else {
+        out.u8(domain_flat);
+        out.u32(domain.partition);
+        out.u32(domain.partitions);
+    }
     out.u64(plan.keys().fingerprint());
     out.text(plan.descriptor());
     return out.bytes();
@@ -20,7 +61,22 @@ std::string make_header(const Plan& plan, RunDomain domain)
 RunDomain read_domain(std::string_view header)
 {
     Decoder decoder(header);
-    RunDomain result{decoder.u32(), decoder.u32()};
+    RunDomain result;
+    const auto kind = decoder.u8();
+    result.partition = decoder.u32();
+    result.partitions = decoder.u32();
+    if (kind == domain_tree) {
+        const auto depth = decoder.u32();
+        if (depth == 0 || depth > max_tree_depth) {
+            throw std::runtime_error("invalid tree partition depth");
+        }
+        result.tree.reserve(depth);
+        for (std::uint32_t index = 0; index < depth; ++index) {
+            result.tree.push_back(get_level(decoder));
+        }
+    } else if (kind != domain_flat) {
+        throw std::runtime_error("unknown run domain descriptor kind");
+    }
     validate_domain(result);
     return result;
 }
@@ -28,7 +84,19 @@ RunDomain read_domain(std::string_view header)
 Plan read_plan(std::string_view header)
 {
     Decoder decoder(header);
+    // Skip the variable-length domain descriptor to reach the plan fields.
+    const auto kind = decoder.u8();
     static_cast<void>(decoder.raw(8));
+    if (kind == domain_tree) {
+        const auto depth = decoder.u32();
+        for (std::uint32_t index = 0; index < depth; ++index) {
+            static_cast<void>(decoder.raw(12));
+            if (decoder.u8() == level_range) {
+                static_cast<void>(decoder.text(max_record_bytes / 2));
+                static_cast<void>(decoder.text(max_record_bytes / 2));
+            }
+        }
+    }
     const auto fingerprint = decoder.u64();
     auto result = Plan::decode(decoder.text());
     decoder.end();
@@ -44,18 +112,91 @@ void check_key(const Key& key, const Plan& plan, RunDomain domain, const std::op
         throw std::runtime_error("run keys must be unique and strictly increasing");
     }
     plan.keys().validate(key);
-    if (domain.partition != no_partition && partition_of(key, domain.partitions) != domain.partition) {
-        throw std::runtime_error("run contains key in wrong partition " + std::to_string(domain.partition));
+    if (domain.partition != no_partition && !domain_contains(domain, key)) {
+        throw std::runtime_error("run contains key outside its partition domain " +
+                                 std::to_string(domain.partition));
     }
 }
 }
 
 void validate_domain(RunDomain domain)
 {
-    if (domain.partitions == 0 || domain.partitions > max_partitions ||
-        (domain.partition != no_partition && domain.partition >= domain.partitions)) {
+    if (domain.partitions == 0 || domain.partitions > max_partitions) {
         throw std::invalid_argument("invalid spill partition domain");
     }
+    if (domain.partition == no_partition) {
+        if (!domain.tree.empty()) {
+            throw std::invalid_argument("global merge domain cannot carry a partition tree");
+        }
+        return;
+    }
+    if (domain.partition >= domain.partitions) {
+        throw std::invalid_argument("invalid spill partition domain");
+    }
+    if (domain.tree.empty()) {
+        return;
+    }
+    if (domain.tree.size() > max_tree_depth) {
+        throw std::invalid_argument("partition tree exceeds the depth limit");
+    }
+    for (const auto& level : domain.tree) {
+        if (level.kind != level_hash && level.kind != level_range) {
+            throw std::invalid_argument("unknown tree partition level kind");
+        }
+        if (level.fanout < 2 || level.fanout > max_partitions || level.partition >= level.fanout) {
+            throw std::invalid_argument("invalid tree partition level");
+        }
+        if (level.lower_bound.size() > max_record_bytes / 2 ||
+            level.upper_bound.size() > max_record_bytes / 2) {
+            throw std::invalid_argument("tree range bound exceeds key limit");
+        }
+        if (level.kind == level_hash &&
+            (!level.lower_bound.empty() || !level.upper_bound.empty())) {
+            throw std::invalid_argument("hash level cannot carry range bounds");
+        }
+        if (level.kind == level_range &&
+            !level.upper_bound.empty() && !level.lower_bound.empty() &&
+            !(level.lower_bound < level.upper_bound)) {
+            throw std::invalid_argument("tree range bounds are not ordered");
+        }
+    }
+}
+
+bool domain_contains(const RunDomain& domain, const Key& key)
+{
+    if (domain.partition == no_partition) {
+        return true;
+    }
+    if (partition_of(key, domain.partitions) != domain.partition) {
+        return false;
+    }
+    for (const auto& level : domain.tree) {
+        if (level.kind == level_range) {
+            if ((!level.lower_bound.empty() && key.bytes < level.lower_bound) ||
+                (!level.upper_bound.empty() && key.bytes >= level.upper_bound)) {
+                return false;
+            }
+            continue;
+        }
+        if (level.kind != level_hash) {
+            throw std::runtime_error("unknown tree partition level kind");
+        }
+        if (subpartition_of(key, level.fanout, level.salt) != level.partition) {
+            return false;
+        }
+    }
+    return true;
+}
+
+RunDomain child_domain(const RunDomain& parent, const TreeLevel& level)
+{
+    if (parent.partition == no_partition || parent.partitions == 0) {
+        throw std::invalid_argument("cannot subdivide a global merge domain");
+    }
+    RunDomain child = parent;
+    child.tree.push_back(level);
+    validate_domain(child);
+    return child;
 }
 
 bool artifact_name(std::string_view filename) noexcept

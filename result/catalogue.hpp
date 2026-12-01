@@ -16,6 +16,9 @@ struct Settings {
     std::uint32_t partitions = 8;
     std::uint32_t fan_in = 8;
     std::uint32_t vector_rows = 64;
+    // Maximum distinct groups any leaf partition domain may hold. Zero disables
+    // partition-tree subdivision and keeps flat external reduction.
+    std::uint32_t group_limit = 0;
     void validate() const;
 };
 
@@ -36,6 +39,10 @@ struct Metrics {
     std::uint64_t passes = 0;
     std::uint64_t merge_peak_estimate = 0;
     std::uint64_t wide_merge_tasks = 0;
+    std::uint64_t split_tasks = 0;
+    std::uint64_t split_bytes = 0;
+    std::uint64_t tree_depth = 0;
+    std::uint64_t leaf_domains = 0;
     MergeWork merge;
 };
 

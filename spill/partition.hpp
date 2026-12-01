@@ -3,6 +3,13 @@
 #include "spill/run.hpp"
 
 namespace fq {
+// Piece index for a strictly ordered group when range-splitting `groups`
+// groups into `pieces` contiguous key ranges. Every piece receives at least
+// one group when pieces <= groups; piece 0 starts at the empty (unbounded)
+// lower bound and every later piece's bound is its first key.
+[[nodiscard]] std::uint32_t range_piece(std::uint64_t index, std::uint64_t groups,
+                                        std::uint32_t pieces);
+
 class PartitionedRows {
 public:
     PartitionedRows(std::span<const PartialRow> sorted_rows, std::uint32_t partitions);

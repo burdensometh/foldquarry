@@ -7,7 +7,7 @@ namespace fq {
 namespace {
 std::size_t bound_count(std::uint32_t partitions)
 {
-    validate_domain({no_partition, partitions});
+    validate_domain(RunDomain{no_partition, partitions, {}});
     return static_cast<std::size_t>(partitions) + 1;
 }
 
@@ -15,6 +15,14 @@ std::uint64_t pointer_charge(std::size_t count)
 {
     return count * sizeof(const PartialRow*);
 }
+}
+
+std::uint32_t range_piece(std::uint64_t index, std::uint64_t groups, std::uint32_t pieces)
+{
+    if (pieces == 0 || pieces > groups || index >= groups) {
+        throw std::invalid_argument("invalid range split request");
+    }
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(pieces - 1, (index * pieces) / groups));
 }
 
 PartitionedRows::PartitionedRows(std::span<const PartialRow> sorted, std::uint32_t partitions)

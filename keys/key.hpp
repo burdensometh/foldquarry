@@ -32,6 +32,7 @@ private:
 };
 
 [[nodiscard]] std::uint32_t partition_of(const Key& key, std::uint32_t partitions);
+[[nodiscard]] std::uint32_t subpartition_of(const Key& key, std::uint32_t partitions, std::uint32_t salt);
 void append_null(Key& key);
 void append_integer(Key& key, std::int64_t value);
 void append_text(Key& key, std::string_view value);

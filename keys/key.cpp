@@ -234,12 +234,20 @@ std::uint64_t KeyLayout::fingerprint() const noexcept
 
 std::uint32_t partition_of(const Key& key, std::uint32_t partitions)
 {
+    return subpartition_of(key, partitions, 0);
+}
+
+std::uint32_t subpartition_of(const Key& key, std::uint32_t partitions, std::uint32_t salt)
+{
     if (partitions == 0) {
         throw std::invalid_argument("partition count must be positive");
     }
     auto hash = digest(key.bytes);
+    hash ^= static_cast<std::uint64_t>(salt) * 0x9e3779b97f4a7c15ULL + 0xd1b54a32d192ed03ULL;
     hash ^= hash >> 33;
     hash *= 0xff51afd7ed558ccdULL;
+    hash ^= hash >> 33;
+    hash *= 0xc4ceb9fe1a85ec53ULL;
     hash ^= hash >> 33;
     return static_cast<std::uint32_t>(hash % partitions);
 }

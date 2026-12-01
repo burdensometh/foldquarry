@@ -32,6 +32,34 @@ fi
 sed -n '1p;4p' expected > bounded.expected
 cmp bounded.expected bounded.tsv
 
+# Skewed keys with a group cap: the reducer subdivides wide partitions but the
+# globally ordered result must be byte-identical to the uncapped run.
+printf 'k:text\tv:int\n' > skew.tsv
+python3 - "$PWD" >> skew.tsv <<'PY'
+import sys
+for i in range(420):
+    sys.stdout.write("hot\t%d\n" % (i % 97))
+for i in range(120):
+    sys.stdout.write("cold%03d\t%d\n" % (i, i))
+PY
+"$fq" pack --input skew.tsv --output skew.fqbatch --batch-rows 32 > /dev/null
+"$fq" run --work skew-flat --input skew.fqbatch --budget 700 --partitions 3 --fan-in 2 \
+  "${query[@]}" > skew-flat.status
+"$fq" run --work skew-tree --input skew.fqbatch --budget 700 --partitions 3 --fan-in 2 \
+  --group-limit 4 "${query[@]}" > skew-tree.status
+grep -Eq '^partition_split_tasks=[1-9]' skew-tree.status
+grep -Eq '^partition_tree_depth=[1-9]' skew-tree.status
+grep -Eq '^partition_leaf_domains=[1-9]' skew-tree.status
+grep -Fx 'partition_split_tasks=0' skew-flat.status
+"$fq" export --work skew-flat > skew-flat.tsv
+"$fq" export --work skew-tree > skew-tree.tsv
+cmp skew-flat.tsv skew-tree.tsv
+"$fq" reconcile --work skew-tree | grep -q 'groups=121'
+"$fq" verify --work skew-tree | grep -q 'result_groups=121'
+# Tree spill artifacts declare a non-root depth and still export.
+tree_file=$(find skew-tree -name 'split-*' | head -1)
+"$fq" read-run --input "$tree_file" 2>&1 >/dev/null | grep -Eq ' depth=[1-9]'
+
 set +e
 "$fq" run --work interrupted-init --input input.fqbatch "${query[@]}" --fault after-input-snapshot:1:exit
 rc=$?
