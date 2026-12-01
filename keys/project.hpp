@@ -19,7 +19,11 @@ private:
         std::span<const std::uint8_t> validity;
         std::span<const std::int64_t> integers;
         std::span<const std::string> texts;
-        Type type;
+        std::span<const std::uint32_t> codes;
+        // Encoded key bytes per dictionary entry, shared by every row with that code.
+        std::vector<std::string> cell_bytes;
+        Type type = Type::integer;
+        bool dictionary = false;
     };
     std::vector<Lane> lanes_;
     std::size_t rows_;

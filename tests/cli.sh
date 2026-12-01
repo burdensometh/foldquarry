@@ -82,3 +82,20 @@ if "$fq" verify --work corrupted; then
     echo 'corrupt trailer accepted' >&2
     exit 1
 fi
+
+"$fq" pack --input input.tsv --output dict.fqbatch --batch-rows 2 --text-encoding dictionary
+"$fq" unpack --input dict.fqbatch > dict-unpacked.tsv
+cmp input.tsv dict-unpacked.tsv
+"$fq" run --work dict-mem --input dict.fqbatch --budget 8192 --partitions 3 --fan-in 2 "${query[@]}" > dict-mem.status
+"$fq" run --work dict-disk --input dict.fqbatch --budget 210 --partitions 3 --fan-in 2 "${query[@]}" > dict-disk.status
+grep -Fx 'flushes=0' dict-mem.status
+grep -Eq '^flushes=[1-9]' dict-disk.status
+cmp mem/final.fqresult dict-mem/final.fqresult
+cmp mem/final.fqresult dict-disk/final.fqresult
+"$fq" export --work dict-disk > dict-disk.tsv
+cmp expected dict-disk.tsv
+"$fq" reconcile --work dict-disk | grep 'rows=6 batches=3 groups=4'
+if "$fq" pack --input input.tsv --output bad.fqbatch --text-encoding zstd; then
+    echo 'unknown text encoding accepted' >&2
+    exit 1
+fi

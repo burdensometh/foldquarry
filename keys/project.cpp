@@ -14,11 +14,23 @@ KeyProjection::KeyProjection(const KeyLayout& layout, const Batch& batch) : rows
         if (column.type() != layout.types()[index]) {
             throw std::invalid_argument("batch key field type differs from query");
         }
+        Lane lane;
+        lane.validity = column.validity();
+        lane.type = column.type();
         if (column.type() == Type::integer) {
-            lanes_.push_back({column.validity(), column.integers(), {}, column.type()});
+            lane.integers = column.integers();
+        } else if (column.dictionary_encoded()) {
+            lane.dictionary = true;
+            lane.codes = column.codes();
+            const auto entries = column.dictionary();
+            lane.cell_bytes.reserve(entries.size());
+            for (const auto& entry : entries) {
+                lane.cell_bytes.push_back(text_cell_bytes(entry));
+            }
         } else {
-            lanes_.push_back({column.validity(), {}, column.texts(), column.type()});
+            lane.texts = column.texts();
         }
+        lanes_.push_back(std::move(lane));
     }
 }
 
@@ -34,6 +46,15 @@ std::vector<Key> KeyProjection::encode(std::size_t begin, std::size_t end) const
                 auto& key = keys[row - begin];
                 if (lane.validity[row]) {
                     append_integer(key, lane.integers[row]);
+                } else {
+                    append_null(key);
+                }
+            }
+        } else if (lane.dictionary) {
+            for (auto row = begin; row < end; ++row) {
+                auto& key = keys[row - begin];
+                if (lane.validity[row]) {
+                    append_cell_bytes(key, lane.cell_bytes[lane.codes[row]]);
                 } else {
                     append_null(key);
                 }
@@ -60,6 +81,8 @@ std::uint64_t KeyProjection::width_upper_bound(std::size_t row) const
             bytes = add_count(bytes, 1);
         } else if (lane.type == Type::integer) {
             bytes = add_count(bytes, 9);
+        } else if (lane.dictionary) {
+            bytes = add_count(bytes, lane.cell_bytes[lane.codes[row]].size());
         } else {
             const auto text = lane.texts[row].size();
             bytes = add_count(bytes, 3 + text * 2);

@@ -35,4 +35,8 @@ private:
 void append_null(Key& key);
 void append_integer(Key& key, std::int64_t value);
 void append_text(Key& key, std::string_view value);
+// Encoded key bytes of one text cell, reusable across a dictionary-encoded lane.
+[[nodiscard]] std::string text_cell_bytes(std::string_view value);
+// Appends bytes produced by text_cell_bytes, enforcing the v1 key limit.
+void append_cell_bytes(Key& key, std::string_view bytes);
 }

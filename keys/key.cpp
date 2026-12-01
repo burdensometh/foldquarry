@@ -144,6 +144,19 @@ void append_text(Key& key, std::string_view value)
     key.bytes.append(2, '\0');
 }
 
+std::string text_cell_bytes(std::string_view value)
+{
+    Key key;
+    append_text(key, value);
+    return std::move(key.bytes);
+}
+
+void append_cell_bytes(Key& key, std::string_view bytes)
+{
+    room(key, bytes.size());
+    key.bytes += bytes;
+}
+
 KeyLayout::KeyLayout(const Schema& schema, std::vector<std::size_t> fields)
     : fields_(std::move(fields))
 {

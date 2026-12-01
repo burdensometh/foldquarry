@@ -153,10 +153,20 @@ FaultHook parse_fault(const Options& options, std::ostream& errors)
 
 void pack(Arguments args, std::ostream& output)
 {
-    const Options opts(args, {"--input", "--output", "--batch-rows"}, {});
+    const Options opts(args, {"--input", "--output", "--batch-rows", "--text-encoding"}, {});
     const auto in = opts.require("--input");
     const auto dest = fs::path(opts.require("--output"));
     const auto rows = checked_size(opts.number("--batch-rows", 1024));
+    auto encoding = TextEncoding::plain;
+    if (const auto choice = opts.optional("--text-encoding")) {
+        if (*choice == "plain") {
+            encoding = TextEncoding::plain;
+        } else if (*choice == "dictionary") {
+            encoding = TextEncoding::dictionary;
+        } else {
+            throw std::invalid_argument("unknown text encoding: " + std::string(*choice));
+        }
+    }
     std::ifstream file;
     std::istream* input = &std::cin;
     if (in != "-") {
@@ -166,7 +176,7 @@ void pack(Arguments args, std::ostream& output)
         }
         input = &file;
     }
-    const auto result = pack_tsv(*input, dest, rows);
+    const auto result = pack_tsv(*input, dest, rows, encoding);
     print_frame(result.frame, output);
     output << " batches=" << result.batches << " rows=" << result.rows << '\n';
 }
@@ -266,7 +276,7 @@ void verify(Arguments args, std::ostream& output)
 void print_help(std::ostream& out)
 {
     out << "FoldQuarry 1.0.0 — vectorized hash aggregation and external reduction\n\n"
-        "  fq pack --input FILE|- --output FILE [--batch-rows N]\n"
+        "  fq pack --input FILE|- --output FILE [--batch-rows N] [--text-encoding plain|dictionary]\n"
         "  fq unpack --input FILE\n"
         "  fq run --input FILE --work DIR --group FIELD[,FIELD]|- --agg ALIAS=OP[:FIELD] ...\n"
         "         [--budget BYTES] [--partitions N] [--fan-in N] [--vector-rows N]\n"

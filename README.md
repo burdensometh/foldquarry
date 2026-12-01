@@ -29,6 +29,8 @@ Choose unused demo and benchmark directories. Release and sanitizer builds are i
 
 TSV starts with tab-separated name:int or name:text declarations. An unescaped \N represents NULL. Text has escapes for backslash, tab, newline, carriage return and NUL. Empty text and NULL are distinct. The group flag uses comma-separated field names or - for global aggregation. Output follows canonical ascending key order with NULL first, signed numeric order and unsigned byte order for text. SUM and AVG ignore NULL. Their output is NULL if the group has no non-NULL numeric inputs. AVG is a reduced fraction, including the denominator /1 when integral. An empty grouped relation has no groups. An empty global aggregate has one row.
 
+Text columns are stored either as plain per-row values or as a per-batch dictionary with u32 codes (fq pack --text-encoding dictionary). One input can mix both encodings. The engine encodes each distinct dictionary entry once per batch and groups by decoded text, so equal texts share a group across encodings and dictionary numbering, while missing values stay in the NULL group and empty text keeps its own group.
+
 The direct library entry points are fq::start, fq::resume and fq::audit in schedule/engine.hpp. fq::BatchReader/Writer, fq::RunReader/Writer and fq::ResultReader/Writer provide the native v1 file entry points. Run readers verify the plan, ordering, domain and integrity. fq::reconcile uses a bounded independent scalar sort and aggregation over the sealed input, then compares typed values group by group against the published result.
 
 ## Workspace and budget

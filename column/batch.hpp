@@ -15,6 +15,10 @@ public:
                                              std::vector<std::uint8_t> validity);
     [[nodiscard]] static Column from_texts(std::vector<std::string> values,
                                           std::vector<std::uint8_t> validity);
+    // Text column stored as a dictionary of distinct values plus one code per row.
+    [[nodiscard]] static Column from_dictionary(std::vector<std::string> dictionary,
+                                               std::vector<std::uint32_t> codes,
+                                               std::vector<std::uint8_t> validity);
     void append(const Cell& value);
     void reserve(std::size_t count);
     [[nodiscard]] Type type() const noexcept;
@@ -22,16 +26,26 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> validity() const noexcept;
     [[nodiscard]] std::span<const std::int64_t> integers() const;
     [[nodiscard]] std::span<const std::string> texts() const;
+    [[nodiscard]] bool dictionary_encoded() const noexcept;
+    [[nodiscard]] std::span<const std::string> dictionary() const;
+    [[nodiscard]] std::span<const std::uint32_t> codes() const;
     [[nodiscard]] Cell at(std::size_t row) const;
 
 private:
+    struct Dictionary {
+        std::vector<std::string> values;
+        std::vector<std::uint32_t> codes;
+    };
     Type type_;
     std::vector<std::uint8_t> valid_;
-    std::variant<std::vector<std::int64_t>, std::vector<std::string>> data_;
+    std::variant<std::vector<std::int64_t>, std::vector<std::string>, Dictionary> data_;
     friend class Batch;
     [[nodiscard]] bool accepts(const Cell& value) const noexcept;
     void pop() noexcept;
 };
+
+// Builds an equivalent dictionary-encoded copy of a text column.
+[[nodiscard]] Column dictionary_encode(const Column& column);
 
 class Batch {
 public:

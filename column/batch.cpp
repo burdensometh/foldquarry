@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace fq {
@@ -56,6 +57,62 @@ Column Column::from_texts(std::vector<std::string> values, std::vector<std::uint
     return column;
 }
 
+Column Column::from_dictionary(std::vector<std::string> dictionary,
+                               std::vector<std::uint32_t> codes,
+                               std::vector<std::uint8_t> validity)
+{
+    validate_vector(codes.size(), validity);
+    if (dictionary.size() > max_batch_rows) {
+        throw std::invalid_argument("dictionary exceeds v1 batch limit");
+    }
+    for (const auto& entry : dictionary) {
+        if (entry.size() > max_text_bytes) {
+            throw std::length_error("text value exceeds v1 limit");
+        }
+    }
+    for (std::size_t index = 0; index < codes.size(); ++index) {
+        if (!validity[index]) {
+            codes[index] = 0;
+        } else if (codes[index] >= dictionary.size()) {
+            throw std::invalid_argument("dictionary code out of range");
+        }
+    }
+    Column column(Type::text);
+    column.data_ = Dictionary{std::move(dictionary), std::move(codes)};
+    column.valid_ = std::move(validity);
+    return column;
+}
+
+Column dictionary_encode(const Column& column)
+{
+    if (column.type() != Type::text) {
+        throw std::invalid_argument("dictionary encoding applies to text columns");
+    }
+    if (column.dictionary_encoded()) {
+        return column;
+    }
+    std::vector<std::string> dictionary;
+    std::unordered_map<std::string, std::uint32_t> slots;
+    std::vector<std::uint32_t> codes;
+    codes.reserve(column.size());
+    const auto values = column.texts();
+    const auto validity = column.validity();
+    for (std::size_t row = 0; row < values.size(); ++row) {
+        if (!validity[row]) {
+            codes.push_back(0);
+            continue;
+        }
+        const auto [slot, inserted] = slots.try_emplace(values[row],
+            static_cast<std::uint32_t>(dictionary.size()));
+        if (inserted) {
+            dictionary.push_back(values[row]);
+        }
+        codes.push_back(slot->second);
+    }
+    return Column::from_dictionary(std::move(dictionary), std::move(codes),
+                                   std::vector<std::uint8_t>(validity.begin(), validity.end()));
+}
+
 bool Column::accepts(const Cell& value) const noexcept
 {
     if (std::holds_alternative<std::monostate>(value)) {
@@ -82,6 +139,22 @@ void Column::append(const Cell& value)
         if (type_ == Type::integer) {
             auto& values = std::get<std::vector<std::int64_t>>(data_);
             values.push_back(valid ? std::get<std::int64_t>(value) : 0);
+        } else if (auto* dictionary = std::get_if<Dictionary>(&data_)) {
+            std::uint32_t code = 0;
+            if (valid) {
+                const auto& text = std::get<std::string>(value);
+                const auto found = std::ranges::find(dictionary->values, text);
+                if (found == dictionary->values.end()) {
+                    if (dictionary->values.size() == max_batch_rows) {
+                        throw std::length_error("dictionary exceeds v1 batch limit");
+                    }
+                    dictionary->values.push_back(text);
+                    code = static_cast<std::uint32_t>(dictionary->values.size() - 1);
+                } else {
+                    code = static_cast<std::uint32_t>(found - dictionary->values.begin());
+                }
+            }
+            dictionary->codes.push_back(code);
         } else {
             auto& values = std::get<std::vector<std::string>>(data_);
             if (valid) {
@@ -98,7 +171,13 @@ void Column::append(const Cell& value)
 
 void Column::pop() noexcept
 {
-    std::visit([](auto& values) { values.pop_back(); }, data_);
+    std::visit([](auto& values) {
+        if constexpr (requires { values.pop_back(); }) {
+            values.pop_back();
+        } else {
+            values.codes.pop_back();
+        }
+    }, data_);
     valid_.pop_back();
 }
 
@@ -108,7 +187,13 @@ void Column::reserve(std::size_t count)
         throw std::length_error("column reservation exceeds batch row limit");
     }
     valid_.reserve(count);
-    std::visit([count](auto& values) { values.reserve(count); }, data_);
+    std::visit([count](auto& values) {
+        if constexpr (requires { values.reserve(count); }) {
+            values.reserve(count);
+        } else {
+            values.codes.reserve(count);
+        }
+    }, data_);
 }
 
 Type Column::type() const noexcept
@@ -136,6 +221,21 @@ std::span<const std::string> Column::texts() const
     return std::get<std::vector<std::string>>(data_);
 }
 
+bool Column::dictionary_encoded() const noexcept
+{
+    return std::holds_alternative<Dictionary>(data_);
+}
+
+std::span<const std::string> Column::dictionary() const
+{
+    return std::get<Dictionary>(data_).values;
+}
+
+std::span<const std::uint32_t> Column::codes() const
+{
+    return std::get<Dictionary>(data_).codes;
+}
+
 Cell Column::at(std::size_t row) const
 {
     if (!valid_.at(row)) {
@@ -143,6 +243,9 @@ Cell Column::at(std::size_t row) const
     }
     if (type_ == Type::integer) {
         return integers()[row];
+    }
+    if (const auto* dictionary = std::get_if<Dictionary>(&data_)) {
+        return dictionary->values[dictionary->codes[row]];
     }
     return texts()[row];
 }

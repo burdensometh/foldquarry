@@ -38,6 +38,10 @@ struct InputStats {
     FrameSummary frame;
 };
 
-[[nodiscard]] InputStats pack_tsv(std::istream& input, const fs::path& output, std::size_t batch_rows);
+// On-disk encoding of a text column within one batch record.
+enum class TextEncoding : std::uint8_t { plain = 0, dictionary = 1 };
+
+[[nodiscard]] InputStats pack_tsv(std::istream& input, const fs::path& output, std::size_t batch_rows,
+                                  TextEncoding encoding = TextEncoding::plain);
 [[nodiscard]] InputStats unpack_tsv(const fs::path& input, std::ostream& output);
 }

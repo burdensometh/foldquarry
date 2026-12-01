@@ -2,6 +2,7 @@
 #include "column/archive.hpp"
 #include "column/text.hpp"
 #include "keys/project.hpp"
+#include "result/reconcile.hpp"
 #include "schedule/engine.hpp"
 
 #include <algorithm>
@@ -389,6 +390,211 @@ void oracle_suite()
         require(expected.str() == exported(workspace), "independent ordered oracle");
     }
 }
+
+void dictionary_suite()
+{
+    TempDir temp;
+    const Schema schema({{"k", Type::text}, {"v", Type::integer}});
+    const std::array groups{std::string("k")};
+    const std::array expressions{std::string("n=count"), std::string("valid=count:v"),
+        std::string("s=sum:v"), std::string("a=avg:v")};
+    const auto plan = Plan::bind(schema, groups, expressions);
+
+    // One file mixes dictionary and plain batches; the dictionaries reuse code 0
+    // for different texts and use different codes for the same text.
+    const auto mixed = temp.path / "mixed.fqbatch";
+    {
+        BatchWriter writer(mixed, schema);
+        writer.append(Batch::from_columns(schema, {
+            Column::from_dictionary({"apple", "cherry"}, {0, 1, 0, 0}, {1, 1, 1, 0}),
+            Column::from_integers({1, 2, 3, 4}, {1, 1, 1, 1})}));
+        writer.append(Batch::from_columns(schema, {
+            Column::from_texts({"apple", "ignored", "", "banana"}, {1, 0, 1, 1}),
+            Column::from_integers({5, 6, 7, 8}, {1, 1, 1, 1})}));
+        writer.append(Batch::from_columns(schema, {
+            Column::from_dictionary({"banana", "apple"}, {0, 1, 0}, {1, 1, 0}),
+            Column::from_integers({9, 10, 0}, {1, 1, 0})}));
+        static_cast<void>(writer.finish());
+    }
+
+    BatchReader reader(mixed);
+    const auto first = reader.next();
+    const auto second = reader.next();
+    const auto third = reader.next();
+    require(first && second && third && !reader.next(), "mixed batch count");
+    require(first->column(0).dictionary_encoded() && third->column(0).dictionary_encoded(),
+            "dictionary batches keep their encoding");
+    require(!second->column(0).dictionary_encoded(), "plain batch stays plain");
+    require(std::ranges::equal(first->column(0).dictionary(),
+                               std::vector<std::string>{"apple", "cherry"}),
+            "dictionary entries roundtrip");
+    require(std::ranges::equal(first->column(0).codes(), std::vector<std::uint32_t>{0, 1, 0, 0}),
+            "dictionary codes roundtrip");
+    require(std::get<std::string>(third->column(0).at(1)) == "apple", "code decodes by value");
+    require(std::holds_alternative<std::monostate>(third->column(0).at(2)) &&
+            std::holds_alternative<std::monostate>(third->column(1).at(2)), "null cells decode");
+
+    // The vectorized dictionary lane must produce the keys of a row-by-row decode.
+    const auto decoded = Batch::from_columns(schema, {
+        Column::from_texts({"apple", "cherry", "apple", ""}, {1, 1, 1, 0}),
+        Column::from_integers({1, 2, 3, 4}, {1, 1, 1, 1})});
+    const KeyLayout row_layout(schema, {0});
+    const auto dict_keys = KeyProjection(row_layout, *first).encode(0, first->size());
+    const auto plain_keys = KeyProjection(row_layout, decoded).encode(0, decoded.size());
+    require(dict_keys == plain_keys, "dictionary projection matches row-by-row decode");
+    const KeyLayout pair_layout(schema, {0, 1});
+    require(KeyProjection(pair_layout, *first).encode(0, first->size()) ==
+            KeyProjection(pair_layout, decoded).encode(0, decoded.size()),
+            "composite dictionary projection matches decode");
+
+    const std::string expected =
+        "k\tn\tvalid\ts\ta\n"
+        "\\N\t3\t2\t10\t5/1\n"
+        "\t1\t1\t7\t7/1\n"
+        "apple\t4\t4\t19\t19/4\n"
+        "banana\t2\t2\t17\t17/2\n"
+        "cherry\t1\t1\t2\t2/1\n";
+    const auto high = start({temp.path / "dict-high", mixed, plan, {8192, 4, 2, 3}});
+    require(high.metrics.flushes == 0 && high.final->records == 5, "dictionary in-memory path");
+    const auto low = start({temp.path / "dict-low", mixed, plan, {200, 3, 2, 3}});
+    require(low.metrics.flushes > 2, "dictionary external path");
+    require(high.final == low.final, "budgets agree on dictionary groups");
+    require(exported(temp.path / "dict-high") == expected, "dictionary group contents");
+    require(exported(temp.path / "dict-low") == expected, "spilled dictionary group contents");
+
+    // Interrupt the external path, then reopen: the result must still match.
+    const auto stalled = temp.path / "dict-stalled";
+    rejects([&] {
+        static_cast<void>(start({stalled, mixed, plan, {200, 3, 2, 3}},
+            [](const FaultContext& context) {
+                if (context.event == Event::after_ingest_commit && context.occurrence == 1) {
+                    throw std::runtime_error("stalled dictionary ingest");
+                }
+            }));
+    }, "stalled dictionary ingest");
+    require(resume(stalled).final == low.final && exported(stalled) == expected,
+            "resumed dictionary run matches");
+    const auto report = reconcile(stalled);
+    require(report.rows == 11 && report.batches == 3 && report.groups == 5,
+            "row-by-row decode reference agrees");
+
+    // Empty dictionary batches and all-NULL dictionary columns.
+    const auto edges = temp.path / "edges.fqbatch";
+    {
+        BatchWriter writer(edges, schema);
+        writer.append(Batch::from_columns(schema, {
+            Column::from_dictionary({"unused"}, {}, {}),
+            Column::from_integers({}, {})}));
+        writer.append(Batch::from_columns(schema, {
+            Column::from_dictionary({}, {0, 0}, {0, 0}),
+            Column::from_integers({0, 0}, {0, 0})}));
+        static_cast<void>(writer.finish());
+    }
+    BatchReader edge_reader(edges);
+    const auto empty = edge_reader.next();
+    const auto nulls = edge_reader.next();
+    require(empty && empty->size() == 0 && empty->column(0).dictionary_encoded() &&
+            empty->column(0).dictionary().size() == 1, "empty dictionary batch");
+    require(nulls && nulls->size() == 2 && !edge_reader.next(), "all-null dictionary batch");
+    require(std::holds_alternative<std::monostate>(nulls->column(0).at(0)) &&
+            std::holds_alternative<std::monostate>(nulls->column(1).at(1)),
+            "null dictionary cells");
+    static_cast<void>(start({temp.path / "dict-nulls", edges, plan, {8192, 2, 2, 2}}));
+    require(exported(temp.path / "dict-nulls") ==
+            "k\tn\tvalid\ts\ta\n\\N\t2\t0\t\\N\t\\N\n", "null dictionary group contents");
+
+    // Appending to a dictionary column interns new values once.
+    auto growing = Column::from_dictionary({"x"}, {}, {});
+    growing.append(Cell(std::string("x")));
+    growing.append(Cell(std::string("y")));
+    growing.append(Cell{});
+    growing.append(Cell(std::string("x")));
+    require(std::ranges::equal(growing.codes(), std::vector<std::uint32_t>{0, 1, 0, 0}),
+            "append interns values");
+    require(std::ranges::equal(growing.dictionary(), std::vector<std::string>{"x", "y"}),
+            "dictionary grows once");
+    require(std::get<std::string>(growing.at(1)) == "y" &&
+            std::holds_alternative<std::monostate>(growing.at(2)), "appended cells decode");
+    auto keyed = Batch::from_columns(schema, {
+        Column::from_dictionary({}, {}, {}),
+        Column::from_integers({}, {})});
+    const std::array<Cell, 2> bad_row{std::string("zz"), std::string("not-an-int")};
+    rejects([&] { keyed.append(bad_row); }, "wrong type");
+    require(keyed.size() == 0 && keyed.column(0).codes().empty(), "dictionary append rolls back");
+
+    // pack with dictionary encoding produces dictionary batches for one query.
+    const std::string body = "k:text\tv:int\napple\t1\n\\N\t2\n\t3\nbanana\t4\napple\t5\n";
+    const auto dict_packed = temp.path / "dict-packed.fqbatch";
+    std::istringstream dict_source(body);
+    const auto dict_stats = pack_tsv(dict_source, dict_packed, 2, TextEncoding::dictionary);
+    require(dict_stats.batches == 3 && dict_stats.rows == 5, "dictionary pack counters");
+    BatchReader packed_reader(dict_packed);
+    while (const auto batch = packed_reader.next()) {
+        require(batch->column(0).dictionary_encoded(), "packed text column is dictionary encoded");
+    }
+    std::ostringstream unpacked;
+    static_cast<void>(unpack_tsv(dict_packed, unpacked));
+    require(unpacked.str() == body, "dictionary pack text roundtrip");
+    const auto plain_packed = temp.path / "plain-packed.fqbatch";
+    std::istringstream plain_source(body);
+    static_cast<void>(pack_tsv(plain_source, plain_packed, 2));
+    const auto from_dict = start({temp.path / "packed-dict", dict_packed, plan, {8192, 4, 2, 3}});
+    const auto from_plain = start({temp.path / "packed-plain", plain_packed, plan, {8192, 4, 2, 3}});
+    require(from_dict.final == from_plain.final, "packed encodings agree on one query");
+
+    // Format and API misuse are rejected.
+    rejects([&] { static_cast<void>(Column::from_dictionary({"a"}, {3}, {1})); }, "out of range");
+    rejects([&] {
+        static_cast<void>(Column::from_dictionary(
+            std::vector<std::string>(max_batch_rows + 1), {}, {}));
+    }, "dictionary exceeds");
+    rejects([&] {
+        static_cast<void>(dictionary_encode(Column::from_integers({1}, {1})));
+    }, "applies to text columns");
+
+    Encoder header;
+    put_schema(header, schema);
+    const auto write_record = [&](const fs::path& path, std::string_view record) {
+        FrameWriter writer(path, batch_magic, header.bytes());
+        writer.append(record);
+        static_cast<void>(writer.publish());
+    };
+    const auto bogus = temp.path / "bogus-encoding.fqbatch";
+    Encoder bad_tag;
+    bad_tag.u32(1);
+    bad_tag.u8(9);
+    bad_tag.u8(0);
+    write_record(bogus, bad_tag.bytes());
+    rejects([&] {
+        BatchReader corrupt(bogus);
+        static_cast<void>(corrupt.next());
+    }, "invalid v1 text encoding");
+
+    const auto huge = temp.path / "huge-dict.fqbatch";
+    Encoder big_dict;
+    big_dict.u32(1);
+    big_dict.u8(static_cast<std::uint8_t>(TextEncoding::dictionary));
+    big_dict.u32(static_cast<std::uint32_t>(max_batch_rows + 1));
+    write_record(huge, big_dict.bytes());
+    rejects([&] {
+        BatchReader corrupt(huge);
+        static_cast<void>(corrupt.next());
+    }, "invalid v1 dictionary size");
+
+    const auto stray = temp.path / "stray-code.fqbatch";
+    Encoder bad_code;
+    bad_code.u32(1);
+    bad_code.u8(static_cast<std::uint8_t>(TextEncoding::dictionary));
+    bad_code.u32(1);
+    bad_code.text("only");
+    bad_code.u8(1);
+    bad_code.u32(5);
+    write_record(stray, bad_code.bytes());
+    rejects([&] {
+        BatchReader corrupt(stray);
+        static_cast<void>(corrupt.next());
+    }, "invalid v1 dictionary code");
+}
 }
 
 int main(int argc, char** argv)
@@ -396,7 +602,8 @@ int main(int argc, char** argv)
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite},
+            {"dictionary", dictionary_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }

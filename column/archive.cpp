@@ -39,8 +39,25 @@ void encode_integer_column(Encoder& out, const Column& column)
 
 void encode_text_column(Encoder& out, const Column& column)
 {
-    const auto data = column.texts();
     const auto validity = column.validity();
+    if (column.dictionary_encoded()) {
+        out.u8(static_cast<std::uint8_t>(TextEncoding::dictionary));
+        const auto entries = column.dictionary();
+        const auto codes = column.codes();
+        out.u32(static_cast<std::uint32_t>(entries.size()));
+        for (const auto& entry : entries) {
+            out.text(entry);
+        }
+        for (std::size_t row = 0; row < codes.size(); ++row) {
+            out.u8(validity[row]);
+            if (validity[row]) {
+                out.u32(codes[row]);
+            }
+        }
+        return;
+    }
+    out.u8(static_cast<std::uint8_t>(TextEncoding::plain));
+    const auto data = column.texts();
     for (std::size_t row = 0; row < data.size(); ++row) {
         out.u8(validity[row]);
         if (validity[row]) {
@@ -72,7 +89,7 @@ Column decode_integers(Decoder& input, std::size_t rows)
     return Column::from_integers(std::move(values), std::move(validity));
 }
 
-Column decode_texts(Decoder& input, std::size_t rows)
+Column decode_plain_texts(Decoder& input, std::size_t rows)
 {
     std::vector<std::uint8_t> validity;
     std::vector<std::string> values;
@@ -88,6 +105,48 @@ Column decode_texts(Decoder& input, std::size_t rows)
         }
     }
     return Column::from_texts(std::move(values), std::move(validity));
+}
+
+Column decode_dictionary_texts(Decoder& input, std::size_t rows)
+{
+    const auto entries = input.u32();
+    if (entries > max_batch_rows) {
+        throw std::runtime_error("invalid v1 dictionary size");
+    }
+    std::vector<std::string> dictionary;
+    dictionary.reserve(entries);
+    for (std::uint32_t index = 0; index < entries; ++index) {
+        dictionary.emplace_back(input.text(max_text_bytes));
+    }
+    std::vector<std::uint8_t> validity;
+    std::vector<std::uint32_t> codes;
+    validity.reserve(rows);
+    codes.reserve(rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto valid = read_validity(input);
+        validity.push_back(valid);
+        std::uint32_t code = 0;
+        if (valid) {
+            code = input.u32();
+            if (code >= dictionary.size()) {
+                throw std::runtime_error("invalid v1 dictionary code");
+            }
+        }
+        codes.push_back(code);
+    }
+    return Column::from_dictionary(std::move(dictionary), std::move(codes), std::move(validity));
+}
+
+Column decode_texts(Decoder& input, std::size_t rows)
+{
+    const auto encoding = input.u8();
+    if (encoding == static_cast<std::uint8_t>(TextEncoding::plain)) {
+        return decode_plain_texts(input, rows);
+    }
+    if (encoding == static_cast<std::uint8_t>(TextEncoding::dictionary)) {
+        return decode_dictionary_texts(input, rows);
+    }
+    throw std::runtime_error("invalid v1 text encoding");
 }
 }
 
@@ -173,7 +232,8 @@ void BatchReader::seek_verified(FramePosition position)
     reader_.seek_verified(position);
 }
 
-InputStats pack_tsv(std::istream& input, const fs::path& output, std::size_t batch_rows)
+InputStats pack_tsv(std::istream& input, const fs::path& output, std::size_t batch_rows,
+                    TextEncoding encoding)
 {
     if (batch_rows == 0 || batch_rows > max_batch_rows) {
         throw std::invalid_argument("batch rows must be between 1 and 65536");
@@ -188,7 +248,17 @@ InputStats pack_tsv(std::istream& input, const fs::path& output, std::size_t bat
     InputStats stats;
     std::size_t batch_bytes = 4;
     const auto flush = [&]() {
-        writer.append(batch);
+        if (encoding == TextEncoding::dictionary) {
+            std::vector<Column> columns;
+            columns.reserve(schema.size());
+            for (std::size_t index = 0; index < schema.size(); ++index) {
+                const auto& column = batch.column(index);
+                columns.push_back(column.type() == Type::text ? dictionary_encode(column) : column);
+            }
+            writer.append(Batch::from_columns(schema, std::move(columns)));
+        } else {
+            writer.append(batch);
+        }
         stats.batches = add_count(stats.batches, 1);
         batch = Batch(schema);
         batch_bytes = 4;
