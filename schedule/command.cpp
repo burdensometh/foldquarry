@@ -19,13 +19,24 @@ using Arguments = std::span<const std::string_view>;
 class Options {
 public:
     Options(Arguments arguments, std::initializer_list<std::string_view> single,
-            std::initializer_list<std::string_view> multiple)
+            std::initializer_list<std::string_view> multiple,
+            std::initializer_list<std::string_view> flags = {})
     {
         while (!arguments.empty()) {
             const auto name = arguments.front();
             const bool accepts_one = std::ranges::find(single, name) != single.end();
-            if (!accepts_one && std::ranges::find(multiple, name) == multiple.end()) {
+            const bool accepts_many = std::ranges::find(multiple, name) != multiple.end();
+            const bool is_flag = std::ranges::find(flags, name) != flags.end();
+            if (!accepts_one && !accepts_many && !is_flag) {
                 throw std::invalid_argument("unknown option: " + std::string(name));
+            }
+            if (is_flag) {
+                if (!options_[name].empty()) {
+                    throw std::invalid_argument("repeated option: " + std::string(name));
+                }
+                options_[name].emplace_back();
+                arguments = arguments.subspan(1);
+                continue;
             }
             if (arguments.size() < 2) {
                 throw std::invalid_argument("missing value for: " + std::string(name));
@@ -182,7 +193,8 @@ void unpack(Arguments args, std::ostream& output, std::ostream& errors)
 void run(Arguments args, std::ostream& output, std::ostream& errors)
 {
     const Options opts(args, {"--input", "--work", "--group", "--budget", "--partitions",
-                             "--fan-in", "--vector-rows", "--fault"}, {"--agg"});
+                             "--fan-in", "--vector-rows", "--fault"}, {"--agg"},
+                       {"--compact-keys"});
     const auto input = fs::path(opts.require("--input"));
     const auto workspace = fs::path(opts.require("--work"));
     const auto groups = split_groups(opts.require("--group"));
@@ -194,6 +206,7 @@ void run(Arguments args, std::ostream& output, std::ostream& errors)
     settings.partitions = opts.number32("--partitions", settings.partitions);
     settings.fan_in = opts.number32("--fan-in", settings.fan_in);
     settings.vector_rows = opts.number32("--vector-rows", settings.vector_rows);
+    settings.compact_keys = opts.has("--compact-keys");
     const auto catalogue = start({workspace, input, std::move(plan), settings}, parse_fault(opts, errors));
     print_status(catalogue, output);
 }
@@ -269,7 +282,7 @@ void print_help(std::ostream& out)
         "  fq pack --input FILE|- --output FILE [--batch-rows N]\n"
         "  fq unpack --input FILE\n"
         "  fq run --input FILE --work DIR --group FIELD[,FIELD]|- --agg ALIAS=OP[:FIELD] ...\n"
-        "         [--budget BYTES] [--partitions N] [--fan-in N] [--vector-rows N]\n"
+        "         [--budget BYTES] [--partitions N] [--fan-in N] [--vector-rows N] [--compact-keys]\n"
         "  fq resume --work DIR\n"
         "  fq inspect --work DIR\n"
         "  fq verify --work DIR\n"

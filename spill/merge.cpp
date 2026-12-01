@@ -41,14 +41,17 @@ MergeWork merge_runs(const fs::path& directory, const Plan& plan, std::span<cons
         return b < a;
     };
     std::priority_queue<std::size_t, std::vector<std::size_t>, decltype(later)> queue(later);
+    // Open every part before consuming any of them: an incompatible key layout
+    // or unsupported encoding must reject the whole merge up front.
     for (const auto& source : sources) {
         if (!artifact_name(source.file)) {
             throw std::invalid_argument("unsafe run filename");
         }
         auto reader = std::make_unique<RunReader>(directory / source.file, &plan, source.info);
         work.input_bytes = add_count(work.input_bytes, source.info.frames.bytes);
-        const auto index = streams.size();
         streams.push_back({std::move(reader), std::nullopt});
+    }
+    for (std::size_t index = 0; index < streams.size(); ++index) {
         if (advance(index)) {
             queue.push(index);
         }

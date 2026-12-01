@@ -16,6 +16,10 @@ struct KeyHash {
     [[nodiscard]] std::size_t operator()(const Key& key) const noexcept;
 };
 
+// Key representations accepted by spill files. v1 is the canonical in-memory
+// representation; compact re-encodes long runs of NUL bytes in text cells.
+enum class KeyEncoding : std::uint8_t { v1 = 1, compact = 2 };
+
 class KeyLayout {
 public:
     KeyLayout(const Schema& schema, std::vector<std::size_t> fields);
@@ -24,6 +28,10 @@ public:
     [[nodiscard]] std::vector<Cell> decode(const Key& key) const;
     [[nodiscard]] Key encode(std::span<const Cell> cells) const;
     void validate(const Key& key) const;
+    // Convert a canonical key to/from the selected spill-file representation.
+    [[nodiscard]] Key encode_file(KeyEncoding encoding, const Key& canonical) const;
+    [[nodiscard]] Key decode_file(KeyEncoding encoding, const Key& stored) const;
+    void validate_file(KeyEncoding encoding, const Key& stored) const;
     [[nodiscard]] std::uint64_t fingerprint() const noexcept;
 private:
     std::vector<std::size_t> fields_;

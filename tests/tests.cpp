@@ -2,6 +2,7 @@
 #include "column/archive.hpp"
 #include "column/text.hpp"
 #include "keys/project.hpp"
+#include "result/reconcile.hpp"
 #include "schedule/engine.hpp"
 
 #include <algorithm>
@@ -83,6 +84,14 @@ std::string exported(const fs::path& dir)
     return output.str();
 }
 
+std::string row_bytes(const Plan& plan, const Key& key, const Partial& stats)
+{
+    Encoder row;
+    row.text(key.bytes);
+    put_partial(row, stats);
+    return row.bytes();
+}
+
 void column_suite()
 {
     TempDir temp;
@@ -146,6 +155,55 @@ void keys_suite()
     rejects([&] { layout.validate(Key{"bad"}); }, "invalid key");
     rejects([&] { layout.validate(Key{std::string(2, '\1')}); }, "truncated");
     rejects([&] { static_cast<void>(KeyLayout(schema, {1, 1})); }, "duplicate group");
+
+    // Compact spill representation round-trips every cell through canonical v1 keys.
+    std::vector<Key> compacted;
+    for (const auto& row : rows) {
+        const std::array<Cell, 2> cells{row[0], row[1]};
+        const auto canonical = layout.encode(cells);
+        const auto compact = layout.encode_file(KeyEncoding::compact, canonical);
+        require(compact.bytes.size() <= canonical.bytes.size(), "compact never enlarges a key");
+        layout.validate_file(KeyEncoding::compact, compact);
+        const auto restored = layout.decode_file(KeyEncoding::compact, compact);
+        require(restored == canonical && layout.decode(restored) == layout.decode(canonical),
+                "compact roundtrip preserves group identity");
+        require(partition_of(restored, 13) == partition_of(canonical, 13),
+                "compact roundtrip preserves partition");
+        compacted.push_back(restored);
+    }
+    require(std::is_sorted(compacted.begin(), compacted.end()), "compact keys keep canonical order");
+
+    // Long runs of NUL bytes must cost fewer key bytes than the v1 escape.
+    const auto zero_run = layout.encode(std::array<Cell, 2>{std::string(40, '\0'), std::int64_t(0)});
+    const auto zero_compact = layout.encode_file(KeyEncoding::compact, zero_run);
+    require(zero_compact.bytes.size() < zero_run.bytes.size(), "long NUL run compacts");
+    require(zero_compact.bytes.front() == '\2', "compact text uses its own marker");
+    rejects([&] { layout.validate(zero_compact); }, "invalid key");
+    const auto single_nul = layout.encode(std::array<Cell, 2>{std::string("a\0", 2), lo});
+    require(layout.encode_file(KeyEncoding::compact, single_nul).bytes.size() ==
+            single_nul.bytes.size(), "single NUL stays the same width");
+
+    // Literal 0xFE bytes, NUL/FE adjacency and empty text survive the compact escape.
+    for (const auto& text : std::vector<std::string>{
+             std::string(), std::string(1, static_cast<char>(254)),
+             std::string("\0\0", 2), std::string("\0\0", 2).append(2, static_cast<char>(254)),
+             std::string("\376\0\376", 3), std::string(255, static_cast<char>(255))}) {
+        const auto canonical = layout.encode(std::array<Cell, 2>{text, lo});
+        const auto compact = layout.encode_file(KeyEncoding::compact, canonical);
+        layout.validate_file(KeyEncoding::compact, compact);
+        require(layout.decode_file(KeyEncoding::compact, compact) == canonical, "FE/NUL escape roundtrip");
+    }
+    rejects([&] {
+        layout.validate_file(KeyEncoding::compact, Key{std::string(2, '\2')});
+    }, "truncated compact key");
+    rejects([&] {
+        layout.validate_file(KeyEncoding::compact,
+                             Key{std::string("\2\xfe\x00", 3)});
+    }, "invalid compact NUL run");
+    rejects([&] { static_cast<void>(layout.encode_file(KeyEncoding{9}, zero_run)); },
+            "unknown key encoding");
+    rejects([&] { static_cast<void>(layout.decode_file(KeyEncoding{9}, zero_run)); },
+            "unknown spill key encoding");
 }
 
 void aggregate_suite()
@@ -201,7 +259,34 @@ void spill_suite()
     left.append({key, stats});
     rejects([&] { left.append({key, stats}); }, "strictly increasing");
     right.append({key, stats});
-    const std::array refs{RunRef{"left.fqspill", left.finish()}, RunRef{"right.fqspill", right.finish()}};
+
+    // A compact-encoded part holds the same canonical key and merges with v1 parts.
+    const auto path3 = temp.path / "compact.fqspill";
+    RunWriter compact(path3, plan, domain, KeyEncoding::compact);
+    compact.append({key, stats});
+    const auto compact_info = compact.finish();
+    const auto left_info = left.finish();
+    const auto right_info = right.finish();
+    const std::array mixed_refs{RunRef{"left.fqspill", left_info},
+                                RunRef{"right.fqspill", right_info},
+                                RunRef{"compact.fqspill", compact_info}};
+    {
+        RunReader reader(path3);
+        require(reader.key_encoding() == KeyEncoding::compact, "compact part advertises its encoding");
+        const auto head = reader.next();
+        require(head && head->key == key, "compact reader returns canonical key");
+        require(!reader.next(), "compact part exhausted");
+    }
+    std::vector<PartialRow> mixed_rows;
+    const auto mixed_work = merge_runs(temp.path, plan, mixed_refs, [&](const PartialRow& row) {
+        mixed_rows.push_back(row);
+    });
+    require(mixed_work.read_groups == 3 && mixed_work.combined_groups == 2 &&
+        mixed_work.written_groups == 1, "mixed v1/compact merge work");
+    require(mixed_rows.size() == 1 && mixed_rows[0].key == key &&
+        mixed_rows[0].partial.rows == 6, "mixed-format merge keeps one logical group");
+
+    const std::array refs{RunRef{"left.fqspill", left_info}, RunRef{"right.fqspill", right_info}};
     std::vector<PartialRow> rows;
     const auto work = merge_runs(temp.path, plan, refs, [&](const PartialRow& row) { rows.push_back(row); });
     require(work.read_groups == 2 && work.combined_groups == 1 && work.written_groups == 1, "merge work");
@@ -248,6 +333,63 @@ void spill_suite()
         ResultReader reader(wrong_result);
         static_cast<void>(reader.next());
     }, "result average disagrees");
+
+    // An unknown key-encoding tag rejects the part before any record is consumed.
+    const auto unknown_encoding = temp.path / "unknown-encoding.fqspill";
+    Encoder unknown_header;
+    unknown_header.u32(domain.partition);
+    unknown_header.u32(domain.partitions);
+    unknown_header.u64(plan.keys().fingerprint());
+    unknown_header.text(plan.descriptor());
+    unknown_header.u8(9);
+    FrameWriter unknown_writer(unknown_encoding, run_magic, unknown_header.bytes());
+    unknown_writer.append(row_bytes(plan, key, stats));
+    static_cast<void>(unknown_writer.publish());
+    rejects([&] { RunReader reader(unknown_encoding); }, "unsupported spill key encoding");
+
+    // A part whose query layout differs is rejected at open time, before merging.
+    const auto other_schema = Schema({{"other", Type::text}, {"bucket", Type::integer},
+                                      {"v", Type::integer}});
+    const std::array other_groups{std::string("other")};
+    const std::array other_exprs{std::string("rows=count"), std::string("valid=count:v"),
+        std::string("s=sum:v"), std::string("a=avg:v")};
+    const auto other_plan = Plan::bind(other_schema, other_groups, other_exprs);
+    const auto foreign = temp.path / "foreign.fqspill";
+    Encoder foreign_header;
+    foreign_header.u32(domain.partition);
+    foreign_header.u32(domain.partitions);
+    foreign_header.u64(other_plan.keys().fingerprint());
+    foreign_header.text(other_plan.descriptor());
+    foreign_header.u8(static_cast<std::uint8_t>(KeyEncoding::compact));
+    FrameWriter foreign_writer(foreign, run_magic, foreign_header.bytes());
+    foreign_writer.append(row_bytes(other_plan, key, stats));
+    static_cast<void>(foreign_writer.publish());
+    rejects([&] {
+        RunReader reader(foreign, &plan);
+    }, "run query layout mismatch");
+    rejects([&] {
+        const std::array bad_refs{RunRef{"foreign.fqspill", RunInfo{domain, {}, 1, 1}}};
+        static_cast<void>(merge_runs(temp.path, plan, bad_refs, [](const PartialRow&) {}));
+    }, "run query layout mismatch");
+
+    // A compact body with a zero-length NUL run is structurally invalid.
+    const auto malformed = temp.path / "malformed-compact.fqspill";
+    Encoder malformed_header;
+    malformed_header.u32(domain.partition);
+    malformed_header.u32(domain.partitions);
+    malformed_header.u64(plan.keys().fingerprint());
+    malformed_header.text(plan.descriptor());
+    malformed_header.u8(static_cast<std::uint8_t>(KeyEncoding::compact));
+    Encoder malformed_row;
+    malformed_row.text(std::string("\2\xfe\x00\x00\x00", 5));
+    put_partial(malformed_row, stats);
+    FrameWriter malformed_writer(malformed, run_magic, malformed_header.bytes());
+    malformed_writer.append(malformed_row.bytes());
+    static_cast<void>(malformed_writer.publish());
+    rejects([&] {
+        RunReader reader(malformed);
+        static_cast<void>(reader.next());
+    }, "invalid compact NUL run");
 }
 
 void lifecycle_suite()
@@ -389,6 +531,56 @@ void oracle_suite()
         require(expected.str() == exported(workspace), "independent ordered oracle");
     }
 }
+
+void compact_suite()
+{
+    TempDir temp;
+    const auto data = temp.path / "zeros.fqbatch";
+    const Schema schema({{"k", Type::text}, {"v", Type::integer}});
+    std::string tsv;
+    tsv += "k:text\tv:int\n";
+    // Keys dominated by long NUL runs, repeated so the small table flushes to disk.
+    for (int round = 0; round < 3; ++round) {
+        for (int group = 0; group < 6; ++group) {
+            tsv += "g" + std::to_string(group) + std::string(64, '\0') + "\t" +
+                std::to_string(group + round) + "\n";
+        }
+    }
+    std::istringstream source(tsv);
+    static_cast<void>(pack_tsv(source, data, 4));
+    const std::array groups{std::string("k")};
+    const std::array expressions{std::string("rows=count"), std::string("valid=count:v"),
+        std::string("s=sum:v"), std::string("a=avg:v")};
+    const auto query = Plan::bind(schema, groups, expressions);
+    const Settings tight{420, 3, 2, 8, false};
+    Settings compact_settings = tight;
+    compact_settings.compact_keys = true;
+    const auto v1_work = temp.path / "v1";
+    const auto compact_work = temp.path / "compact";
+    const auto v1 = start({v1_work, data, query, tight});
+    const auto compact = start({compact_work, data, query, compact_settings});
+    require(v1.metrics.flushes > 0 && compact.metrics.flushes > 0, "both take the external path");
+    require(exported(v1_work) == exported(compact_work), "compact workspace yields identical output");
+    require(compact.final == v1.final, "published final frames are byte-identical");
+    require(compact.metrics.source_bytes < v1.metrics.source_bytes,
+            "compact source runs occupy fewer bytes");
+
+    const auto catalogue = read_catalogue(compact_work);
+    require(catalogue.settings.compact_keys, "compact setting persists in the manifest");
+    bool saw_compact = false;
+    for (const auto& ref : catalogue.runs) {
+        RunReader reader(compact_work / ref.file, &query, ref.info);
+        if (reader.key_encoding() == KeyEncoding::compact) {
+            saw_compact = true;
+        }
+        while (const auto row = reader.next()) {
+            query.keys().validate(row->key);
+        }
+    }
+    require(saw_compact, "at least one registered part uses the compact encoding");
+    static_cast<void>(audit(compact_work));
+    static_cast<void>(reconcile(compact_work));
+}
 }
 
 int main(int argc, char** argv)
@@ -396,7 +588,8 @@ int main(int argc, char** argv)
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite},
+            {"compact", compact_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }

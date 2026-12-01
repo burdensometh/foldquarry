@@ -140,6 +140,7 @@ void print_status(const Catalogue& cat, std::ostream& out)
         << "budget_bytes=" << cat.settings.budget << '\n'
         << "partitions=" << cat.settings.partitions << '\n'
         << "fan_in=" << cat.settings.fan_in << '\n'
+        << "compact_keys=" << (cat.settings.compact_keys ? "on" : "off") << '\n'
         << "input_rows=" << metrics.input_rows << '\n'
         << "input_batches=" << metrics.input_batches << '\n'
         << "table_peak_bytes=" << metrics.table_peak << '\n'

@@ -116,6 +116,8 @@ std::string catalogue_header(const Catalogue& cat)
     if (cat.final) {
         put_summary(out, *cat.final);
     }
+    // Optional trailing field: its absence in v1 catalogues is detected via remaining().
+    out.u8(static_cast<std::uint8_t>(cat.settings.compact_keys));
     return out.bytes();
 }
 
@@ -123,7 +125,11 @@ Catalogue catalogue_from(std::string_view bytes)
 {
     Decoder in(bytes);
     auto plan = Plan::decode(in.text());
-    const Settings settings{in.u64(), in.u32(), in.u32(), in.u32()};
+    Settings settings;
+    settings.budget = in.u64();
+    settings.partitions = in.u32();
+    settings.fan_in = in.u32();
+    settings.vector_rows = in.u32();
     const FileIdentity input{in.u64(), in.u64()};
     Catalogue cat(std::move(plan), settings, input);
     cat.phase = static_cast<Phase>(in.u8());
@@ -136,6 +142,14 @@ Catalogue catalogue_from(std::string_view bytes)
     }
     if (valid) {
         cat.final = get_summary(in);
+    }
+    // The compact-keys flag is an optional trailing byte; catalogues without it are v1.
+    if (in.remaining() != 0) {
+        const auto flag = in.u8();
+        if (flag > 1) {
+            throw std::runtime_error("invalid compact keys marker");
+        }
+        cat.settings.compact_keys = flag != 0;
     }
     in.end();
     return cat;

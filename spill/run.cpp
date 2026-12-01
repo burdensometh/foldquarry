@@ -6,7 +6,7 @@
 
 namespace fq {
 namespace {
-std::string make_header(const Plan& plan, RunDomain domain)
+std::string make_header(const Plan& plan, RunDomain domain, KeyEncoding key_encoding)
 {
     validate_domain(domain);
     Encoder out;
@@ -14,6 +14,7 @@ std::string make_header(const Plan& plan, RunDomain domain)
     out.u32(domain.partitions);
     out.u64(plan.keys().fingerprint());
     out.text(plan.descriptor());
+    out.u8(static_cast<std::uint8_t>(key_encoding));
     return out.bytes();
 }
 
@@ -25,13 +26,31 @@ RunDomain read_domain(std::string_view header)
     return result;
 }
 
+KeyEncoding read_key_encoding(std::string_view header)
+{
+    Decoder decoder(header);
+    static_cast<void>(decoder.raw(8));
+    static_cast<void>(decoder.u64());
+    static_cast<void>(decoder.text());
+    // The key-encoding tag is an optional trailing byte: files without it are v1.
+    if (decoder.remaining() == 0) {
+        return KeyEncoding::v1;
+    }
+    const auto tag = decoder.u8();
+    decoder.end();
+    const auto encoding = static_cast<KeyEncoding>(tag);
+    if (encoding != KeyEncoding::v1 && encoding != KeyEncoding::compact) {
+        throw std::runtime_error("unsupported spill key encoding");
+    }
+    return encoding;
+}
+
 Plan read_plan(std::string_view header)
 {
     Decoder decoder(header);
     static_cast<void>(decoder.raw(8));
     const auto fingerprint = decoder.u64();
     auto result = Plan::decode(decoder.text());
-    decoder.end();
     if (result.keys().fingerprint() != fingerprint) {
         throw std::runtime_error("run layout fingerprint mismatch");
     }
@@ -73,9 +92,13 @@ bool artifact_name(std::string_view filename) noexcept
     return true;
 }
 
-RunWriter::RunWriter(const fs::path& path, const Plan& plan, RunDomain domain)
-    : plan_(plan), domain_(domain), frame_(path, run_magic, make_header(plan, domain))
+RunWriter::RunWriter(const fs::path& path, const Plan& plan, RunDomain domain, KeyEncoding key_encoding)
+    : plan_(plan), domain_(domain), key_encoding_(key_encoding),
+      frame_(path, run_magic, make_header(plan, domain, key_encoding))
 {
+    if (key_encoding != KeyEncoding::v1 && key_encoding != KeyEncoding::compact) {
+        throw std::invalid_argument("unknown spill key encoding");
+    }
 }
 
 void RunWriter::append(const PartialRow& row)
@@ -86,8 +109,10 @@ void RunWriter::append(const PartialRow& row)
         throw std::runtime_error("run cannot contain an empty group");
     }
     const auto total = add_count(rows_, row.partial.rows);
+    const auto stored = plan_.keys().encode_file(key_encoding_, row.key);
+    plan_.keys().validate_file(key_encoding_, stored);
     Encoder out;
-    out.text(row.key.bytes);
+    out.text(stored.bytes);
     put_partial(out, row.partial);
     frame_.append(out.bytes());
     previous_ = row.key;
@@ -102,7 +127,8 @@ RunInfo RunWriter::finish()
 
 RunReader::RunReader(const fs::path& path, const Plan* expected_plan, std::optional<RunInfo> expected)
     : frame_(path, run_magic), domain_(read_domain(frame_.header())),
-      plan_(read_plan(frame_.header())), expected_(expected)
+      key_encoding_(read_key_encoding(frame_.header())), plan_(read_plan(frame_.header())),
+      expected_(expected)
 {
     if (expected_plan && expected_plan->descriptor() != plan_.descriptor()) {
         throw std::runtime_error("run query layout mismatch: " + path.string());
@@ -122,6 +148,11 @@ RunDomain RunReader::domain() const noexcept
     return domain_;
 }
 
+KeyEncoding RunReader::key_encoding() const noexcept
+{
+    return key_encoding_;
+}
+
 std::optional<PartialRow> RunReader::next()
 {
     const auto bytes = frame_.next();
@@ -133,7 +164,9 @@ std::optional<PartialRow> RunReader::next()
     }
     Decoder in(*bytes);
     largest_record_ = std::max<std::uint64_t>(largest_record_, bytes->size());
-    Key key{std::string(in.text(max_record_bytes / 2))};
+    Key stored{std::string(in.text(max_record_bytes / 2))};
+    plan_.keys().validate_file(key_encoding_, stored);
+    const auto key = plan_.keys().decode_file(key_encoding_, stored);
     check_key(key, plan_, domain_, previous_);
     auto state = get_partial(in, plan_);
     in.end();

@@ -16,6 +16,7 @@ struct Settings {
     std::uint32_t partitions = 8;
     std::uint32_t fan_in = 8;
     std::uint32_t vector_rows = 64;
+    bool compact_keys = false;
     void validate() const;
 };
 

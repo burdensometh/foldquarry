@@ -32,12 +32,14 @@ struct RunRef {
 
 class RunWriter {
 public:
-    RunWriter(const fs::path& path, const Plan& plan, RunDomain domain);
+    RunWriter(const fs::path& path, const Plan& plan, RunDomain domain,
+              KeyEncoding key_encoding = KeyEncoding::v1);
     void append(const PartialRow& row);
     [[nodiscard]] RunInfo finish();
 private:
     const Plan& plan_;
     RunDomain domain_;
+    KeyEncoding key_encoding_;
     FrameWriter frame_;
     std::optional<Key> previous_;
     std::uint64_t rows_ = 0;
@@ -50,11 +52,13 @@ public:
                        std::optional<RunInfo> expected = std::nullopt);
     [[nodiscard]] const Plan& plan() const noexcept;
     [[nodiscard]] RunDomain domain() const noexcept;
+    [[nodiscard]] KeyEncoding key_encoding() const noexcept;
     [[nodiscard]] std::optional<PartialRow> next();
     [[nodiscard]] RunInfo summary() const;
 private:
     FrameReader frame_;
     RunDomain domain_;
+    KeyEncoding key_encoding_;
     Plan plan_;
     std::optional<RunInfo> expected_;
     std::optional<Key> previous_;

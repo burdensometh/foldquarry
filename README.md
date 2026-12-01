@@ -20,7 +20,7 @@ Choose unused demo and benchmark directories. Release and sanitizer builds are i
 ./build/fq pack --input demo/fixture.tsv --output /tmp/input.fqbatch --batch-rows 3
 ./build/fq run --input /tmp/input.fqbatch --work /tmp/query --group region,bucket \
   --agg rows=count --agg valid=count:amount --agg total=sum:amount --agg mean=avg:amount \
-  --budget 512 --partitions 5 --fan-in 3
+  --budget 512 --partitions 5 --fan-in 3 [--compact-keys]
 ./build/fq inspect --work /tmp/query
 ./build/fq export --work /tmp/query
 ./build/fq verify --work /tmp/query
@@ -30,6 +30,8 @@ Choose unused demo and benchmark directories. Release and sanitizer builds are i
 TSV starts with tab-separated name:int or name:text declarations. An unescaped \N represents NULL. Text has escapes for backslash, tab, newline, carriage return and NUL. Empty text and NULL are distinct. The group flag uses comma-separated field names or - for global aggregation. Output follows canonical ascending key order with NULL first, signed numeric order and unsigned byte order for text. SUM and AVG ignore NULL. Their output is NULL if the group has no non-NULL numeric inputs. AVG is a reduced fraction, including the denominator /1 when integral. An empty grouped relation has no groups. An empty global aggregate has one row.
 
 The direct library entry points are fq::start, fq::resume and fq::audit in schedule/engine.hpp. fq::BatchReader/Writer, fq::RunReader/Writer and fq::ResultReader/Writer provide the native v1 file entry points. Run readers verify the plan, ordering, domain and integrity. fq::reconcile uses a bounded independent scalar sort and aggregation over the sealed input, then compares typed values group by group against the published result.
+
+Spill keys default to the canonical v1 encoding. The optional `--compact-keys` setting (Settings::compact_keys, persisted in the manifest) writes FQSPILL1 parts with a compact text encoding that turns long runs of NUL bytes into two-byte run markers, shrinking keys that contain many zero bytes. Canonical v1 keys remain the in-memory representation, so group identity, NULL/negative-integer ordering and partition routing are unchanged; FQFINAL1 output is byte-identical. Untagged FQSPILL1 files are read directly as v1, and a merge consumes v1 and compact parts of the same query together, transcoding each to the canonical key before comparison. An unsupported key-encoding tag rejects the part when it is opened, before any part is consumed.
 
 ## Workspace and budget
 

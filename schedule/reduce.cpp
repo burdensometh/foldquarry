@@ -26,7 +26,9 @@ public:
             } else {
                 auto name = "merge-r" + std::to_string(round) + "-n" +
                     std::to_string(next.size()) + ".fqspill";
-                RunWriter writer(execution_.workspace / name, cat.plan, {partition, cat.settings.partitions});
+                const auto encoding = cat.settings.compact_keys ? KeyEncoding::compact : KeyEncoding::v1;
+                RunWriter writer(execution_.workspace / name, cat.plan,
+                                 {partition, cat.settings.partitions}, encoding);
                 const auto work = merge_runs(execution_.workspace, cat.plan, input.runs,
                     [&writer](const PartialRow& row) { writer.append(row); });
                 const auto info = writer.finish();
