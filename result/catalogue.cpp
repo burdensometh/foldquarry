@@ -116,6 +116,15 @@ std::string catalogue_header(const Catalogue& cat)
     if (cat.final) {
         put_summary(out, *cat.final);
     }
+    out.u32(static_cast<std::uint32_t>(cat.generations.size()));
+    for (const auto& generation : cat.generations) {
+        out.text(generation.file);
+        out.u32(static_cast<std::uint32_t>(generation.aliases.size()));
+        for (const auto& alias : generation.aliases) {
+            out.text(alias);
+        }
+        put_summary(out, generation.frame);
+    }
     return out.bytes();
 }
 
@@ -136,6 +145,24 @@ Catalogue catalogue_from(std::string_view bytes)
     }
     if (valid) {
         cat.final = get_summary(in);
+    }
+    const auto generation_count = in.u32();
+    if (generation_count > 1024) {
+        throw std::runtime_error("too many registered result generations");
+    }
+    for (std::uint32_t index = 0; index < generation_count; ++index) {
+        ResultGeneration generation;
+        generation.file = std::string(in.text(120));
+        const auto alias_count = in.u32();
+        if (alias_count == 0 || alias_count > max_expressions) {
+            throw std::runtime_error("invalid projection alias count");
+        }
+        generation.aliases.reserve(alias_count);
+        for (std::uint32_t alias = 0; alias < alias_count; ++alias) {
+            generation.aliases.emplace_back(in.text(64));
+        }
+        generation.frame = get_summary(in);
+        cat.generations.push_back(std::move(generation));
     }
     in.end();
     return cat;
@@ -241,6 +268,47 @@ void validate_execution_metrics(const Catalogue& catalogue)
         }
     }
 }
+
+void validate_generations(const Catalogue& catalogue)
+{
+    if (catalogue.generations.empty()) {
+        return;
+    }
+    if (!catalogue.final || catalogue.phase != Phase::complete) {
+        throw std::runtime_error("projected generations require a completed published result");
+    }
+    std::unordered_set<std::string> known_files{
+        std::string(input_name), std::string(catalogue_name), ".lock", std::string(result_name)};
+    for (const auto& run : catalogue.runs) {
+        known_files.insert(run.file);
+    }
+    std::unordered_set<std::string> generation_files;
+    for (const auto& generation : catalogue.generations) {
+        if (!artifact_name(generation.file) || !generation_files.insert(generation.file).second ||
+            known_files.contains(generation.file)) {
+            throw std::runtime_error("invalid registered projection artifact: " + generation.file);
+        }
+        if (generation.aliases.empty() || generation.aliases.size() > max_expressions) {
+            throw std::runtime_error("invalid projection alias list for " + generation.file);
+        }
+        std::unordered_set<std::string> alias_names;
+        for (const auto& alias : generation.aliases) {
+            if (!valid_name(alias) || !alias_names.insert(alias).second) {
+                throw std::runtime_error("invalid or duplicate projection alias: " + alias);
+            }
+            const auto& outputs = catalogue.plan.outputs();
+            if (std::ranges::none_of(outputs, [&](const OutputBinding& binding) {
+                    return binding.name == alias;
+                })) {
+                throw std::runtime_error("projection alias absent from published plan: " + alias);
+            }
+        }
+        if (generation.frame.bytes == 0 || generation.frame.records != catalogue.final->records) {
+            throw std::runtime_error("projection frame does not cover every published group: " +
+                                     generation.file);
+        }
+    }
+}
 }
 
 void Settings::validate() const
@@ -305,6 +373,18 @@ void Catalogue::validate() const
     }
     validate_runs(*this);
     validate_execution_metrics(*this);
+    validate_generations(*this);
+}
+
+const ResultGeneration* Catalogue::find_generation(std::span<const std::string> aliases) const
+{
+    for (const auto& generation : generations) {
+        if (generation.aliases.size() == aliases.size() &&
+            std::ranges::equal(generation.aliases, aliases)) {
+            return &generation;
+        }
+    }
+    return nullptr;
 }
 
 void write_catalogue(const fs::path& workspace, const Catalogue& catalogue)

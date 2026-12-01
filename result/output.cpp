@@ -4,8 +4,7 @@
 #include <utility>
 
 namespace fq {
-namespace {
-void put_values(Encoder& out, const std::vector<Value>& values)
+void put_result_values(Encoder& out, std::span<const Value> values)
 {
     for (const auto& value : values) {
         if (const auto* count = std::get_if<std::uint64_t>(&value)) {
@@ -23,7 +22,7 @@ void put_values(Encoder& out, const std::vector<Value>& values)
     }
 }
 
-std::vector<Value> get_values(Decoder& in, const Plan& plan)
+std::vector<Value> read_result_values(Decoder& in, const Plan& plan)
 {
     std::vector<Value> values;
     values.reserve(plan.outputs().size());
@@ -54,7 +53,7 @@ std::vector<Value> get_values(Decoder& in, const Plan& plan)
     return values;
 }
 
-void check_order(const Plan& plan, const std::optional<Key>& previous, const Key& key)
+void check_result_key_order(const Plan& plan, const std::optional<Key>& previous, const Key& key)
 {
     if (previous && !(previous.value() < key)) {
         throw std::runtime_error("result keys must be unique and strictly increasing");
@@ -62,6 +61,7 @@ void check_order(const Plan& plan, const std::optional<Key>& previous, const Key
     plan.keys().validate(key);
 }
 
+namespace {
 struct ObservedMeasure {
     const Value* count = nullptr;
     const Value* sum = nullptr;
@@ -124,14 +124,14 @@ ResultWriter::ResultWriter(const fs::path& output, const Plan& plan)
 
 void ResultWriter::append(const PartialRow& row)
 {
-    check_order(plan_, previous_, row.key);
+    check_result_key_order(plan_, previous_, row.key);
     if (row.partial.rows == 0 && !plan_.keys().fields().empty()) {
         throw std::runtime_error("cannot publish empty keyed group");
     }
     const auto values = finalize(plan_, row.partial);
     Encoder out;
     out.text(row.key.bytes);
-    put_values(out, values);
+    put_result_values(out, values);
     frame_.append(out.bytes());
     previous_ = row.key;
 }
@@ -141,8 +141,8 @@ FrameSummary ResultWriter::finish()
     return frame_.publish();
 }
 
-ResultReader::ResultReader(const fs::path& input)
-    : frame_(input, result_magic), plan_(Plan::decode(frame_.header()))
+ResultReader::ResultReader(const fs::path& input, std::string_view magic)
+    : frame_(input, magic), plan_(Plan::decode(frame_.header()))
 {
 }
 
@@ -159,8 +159,8 @@ std::optional<ResultRow> ResultReader::next()
     }
     Decoder in(*bytes);
     Key key{std::string(in.text(max_record_bytes / 2))};
-    check_order(plan_, previous_, key);
-    auto values = get_values(in, plan_);
+    check_result_key_order(plan_, previous_, key);
+    auto values = read_result_values(in, plan_);
     in.end();
     validate_result_values(plan_, values);
     previous_ = key;

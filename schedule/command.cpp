@@ -1,16 +1,19 @@
 #include "schedule/command.hpp"
 
 #include "column/archive.hpp"
+#include "result/projection.hpp"
 #include "result/reconcile.hpp"
 #include "schedule/engine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace fq {
 namespace {
@@ -114,10 +117,52 @@ std::vector<std::string> split_groups(std::string_view spec)
     }
 }
 
-void print_frame(const FrameSummary& stats, std::ostream& out)
+void print_frame(const FrameSummary& stats, std::ostream& out, std::string_view format = "v1")
 {
-    out << "format=v1 records=" << stats.records << " digest=" << hex_digest(stats.digest)
+    out << "format=" << format << " records=" << stats.records << " digest=" << hex_digest(stats.digest)
         << " bytes=" << stats.bytes;
+}
+
+// Collects alias lists supplied as comma-separated values and/or repeated
+// options under the supported projection spellings, preserving the order in
+// which the options appear on the command line (the requested output order).
+std::vector<std::string> requested_columns(Arguments args)
+{
+    static constexpr std::array<std::string_view, 7> options{
+        "--columns", "--aliases", "--alias", "--cols", "--project", "--projection", "--agg"};
+    std::vector<std::string> columns;
+    while (!args.empty()) {
+        const auto name = args.front();
+        const bool is_alias_option = std::ranges::find(options, name) != options.end();
+        if (is_alias_option && args.size() >= 2) {
+            std::string_view spec = args[1];
+            for (;;) {
+                const auto comma = spec.find(',');
+                const auto alias = spec.substr(0, comma);
+                if (!alias.empty()) {
+                    columns.emplace_back(alias);
+                }
+                if (comma == std::string_view::npos) {
+                    break;
+                }
+                spec.remove_prefix(comma + 1);
+            }
+            args = args.subspan(2);
+        } else {
+            args = args.subspan(1);
+        }
+    }
+    return columns;
+}
+
+void print_alias_list(const std::vector<std::string>& aliases, std::ostream& out)
+{
+    for (std::size_t index = 0; index < aliases.size(); ++index) {
+        if (index != 0) {
+            out << ',';
+        }
+        out << aliases[index];
+    }
 }
 
 FaultHook parse_fault(const Options& options, std::ostream& errors)
@@ -207,7 +252,9 @@ void resume_command(Arguments args, std::ostream& output, std::ostream& errors)
 
 void export_command(Arguments args, std::ostream& output, std::ostream& errors)
 {
-    const Options opts(args, {"--work", "--input", "--limit"}, {"--from-cell"});
+    const Options opts(args, {"--work", "--input", "--limit"},
+                       {"--from-cell", "--columns", "--aliases", "--alias", "--cols",
+                        "--project", "--projection"});
     if (opts.has("--work") == opts.has("--input")) {
         throw std::invalid_argument("use exactly one of --work or --input");
     }
@@ -216,11 +263,70 @@ void export_command(Arguments args, std::ostream& output, std::ostream& errors)
         range.at_least = opts.all("--from-cell");
     }
     range.limit = opts.number("--limit", range.limit);
-    const auto stats = opts.has("--work")
-        ? export_workspace(fs::path(opts.require("--work")), output, range)
-        : export_result(fs::path(opts.require("--input")), output, range);
-    print_frame(stats.frame, errors);
+    const auto columns = requested_columns(args);
+    ExportStats stats;
+    if (opts.has("--work")) {
+        const auto workspace = fs::path(opts.require("--work"));
+        if (columns.empty()) {
+            stats = export_workspace(workspace, output, range);
+        } else {
+            stats = export_workspace_columns(workspace, output, columns, range);
+        }
+    } else {
+        const auto input = fs::path(opts.require("--input"));
+        const auto magic = result_file_magic(input);
+        if (magic != projected_result_magic && magic != result_magic) {
+            throw std::runtime_error("unexpected result magic: " + magic);
+        }
+        if (columns.empty()) {
+            stats = export_result(input, output, range, nullptr, magic);
+        } else {
+            stats = export_result_columns(input, output, range, columns, magic);
+        }
+    }
+    print_frame(stats.frame, errors, stats.format);
     errors << " scanned=" << stats.scanned << " emitted=" << stats.emitted << '\n';
+}
+
+void convert_command(Arguments args, std::ostream& output, std::ostream& errors)
+{
+    const Options opts(args, {"--work", "--input", "--output", "--fault"},
+                       {"--columns", "--aliases", "--alias", "--cols", "--project",
+                        "--projection", "--agg"});
+    if (opts.has("--work") == opts.has("--input")) {
+        throw std::invalid_argument("use exactly one of --work or --input");
+    }
+    auto columns = requested_columns(args);
+    if (columns.empty()) {
+        throw std::invalid_argument("conversion requires --columns alias1,alias2");
+    }
+    const auto hook = parse_fault(opts, errors);
+    if (opts.has("--work")) {
+        const auto report = convert_projection(fs::path(opts.require("--work")),
+                                              std::move(columns), hook);
+        output << "converted format=" << projected_result_magic << " file=" << report.file
+               << " aliases=";
+        print_alias_list(report.aliases, output);
+        output << " records=" << report.frame.records << " digest=" << hex_digest(report.frame.digest)
+               << " bytes=" << report.frame.bytes << " revision=" << report.revision
+               << " reused=" << (report.reused ? 1 : 0) << '\n';
+        print_frame(report.frame, errors, projected_result_magic);
+        errors << '\n';
+    } else {
+        if (!opts.has("--output")) {
+            throw std::invalid_argument("direct conversion requires --output FILE");
+        }
+        const auto input = fs::path(opts.require("--input"));
+        const auto destination = fs::path(opts.require("--output"));
+        const auto stats = convert_result_file(input, destination, columns);
+        output << "converted format=" << projected_result_magic << " output=" << opts.require("--output")
+               << " aliases=";
+        print_alias_list(columns, output);
+        output << " records=" << stats.frame.records << " digest=" << hex_digest(stats.frame.digest)
+               << " bytes=" << stats.frame.bytes << '\n';
+        print_frame(stats.frame, errors, projected_result_magic);
+        errors << " scanned=" << stats.scanned << " emitted=" << stats.emitted << '\n';
+    }
 }
 
 void read_run(Arguments args, std::ostream& output, std::ostream& errors)
@@ -257,7 +363,15 @@ void verify(Arguments args, std::ostream& output)
     output << "phase=" << phase_name(detail.phase) << " revision=" << detail.revision
         << " input_rows=" << detail.input_rows << " input_batches=" << detail.input_batches
         << " registered_runs=" << detail.registered_runs << " registered_rows=" << detail.registered_rows
-        << " registered_bytes=" << detail.registered_bytes << " result_groups=" << detail.result_groups << '\n';
+        << " registered_bytes=" << detail.registered_bytes << " result_groups=" << detail.result_groups
+        << " projections=" << detail.projections << '\n';
+    for (const auto& projection : detail.projection_details) {
+        output << "registered_projection=" << projection.file << " format="
+               << projected_result_magic << " aliases=";
+        print_alias_list(projection.aliases, output);
+        output << " projection_groups=" << projection.groups
+               << " projection_digest=" << hex_digest(projection.frame.digest) << '\n';
+    }
     for (const auto& name : detail.unregistered) {
         output << "unregistered=" << name << '\n';
     }
@@ -275,9 +389,15 @@ void print_help(std::ostream& out)
         "  fq verify --work DIR\n"
         "  fq reconcile --work DIR [--max-rows N] [--max-projection-bytes N]\n"
         "  fq read-run --input FILE\n"
-        "  fq export (--work DIR|--input FILE) [--from-cell TOKEN ...] [--limit N]\n\n"
+        "  fq export (--work DIR|--input FILE) [--columns ALIAS[,ALIAS] ...] [--from-cell TOKEN ...] [--limit N]\n"
+        "  fq convert (--work DIR|--input FILE) --columns ALIAS[,ALIAS] ... [--output FILE]\n"
+        "         [--fault EVENT:N:error|exit]  (alias: fq project|projection)\n\n"
         "Operations: count (all rows), count:FIELD, sum:FIELD, avg:FIELD.\n"
-        "run/resume accept --fault EVENT:N:error|exit for local deterministic checks.\n";
+        "convert writes a FQFINAL2 column projection in the requested alias order;\n"
+        "with --work it registers a new result generation in the manifest, visible\n"
+        "to a fresh inspect/export after the commit. run/resume/convert accept\n"
+        "--fault EVENT:N:error|exit for local deterministic checks.\n"
+        "Conversion fault events: after-projection-write, after-projection-commit.\n";
 }
 
 void reconcile_command(Arguments args, std::ostream& output)
@@ -313,6 +433,8 @@ int command(Arguments argv, std::ostream& output, std::ostream& errors)
             resume_command(args, output, errors);
         } else if (action == "export") {
             export_command(args, output, errors);
+        } else if (action == "convert" || action == "project" || action == "projection") {
+            convert_command(args, output, errors);
         } else if (action == "read-run") {
             read_run(args, output, errors);
         } else if (action == "inspect") {

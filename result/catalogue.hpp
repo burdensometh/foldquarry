@@ -46,6 +46,13 @@ struct IngestPoint {
     friend bool operator==(const IngestPoint&, const IngestPoint&) = default;
 };
 
+struct ResultGeneration {
+    std::string file;
+    std::vector<std::string> aliases;
+    FrameSummary frame;
+    friend bool operator==(const ResultGeneration&, const ResultGeneration&) = default;
+};
+
 struct Catalogue {
     Catalogue(Plan bound, Settings settings, FileIdentity input);
     Plan plan;
@@ -57,6 +64,8 @@ struct Catalogue {
     std::optional<IngestPoint> ingest_point;
     std::vector<RunRef> runs;
     std::optional<FrameSummary> final;
+    std::vector<ResultGeneration> generations;
+    [[nodiscard]] const ResultGeneration* find_generation(std::span<const std::string> aliases) const;
     void validate() const;
 };
 

@@ -15,6 +15,8 @@ constexpr std::array events{
     Event::after_merge_write,
     Event::after_result_write,
     Event::after_result_commit,
+    Event::after_projection_write,
+    Event::after_projection_commit,
 };
 
 void init_directory(const fs::path& workspace)
@@ -133,6 +135,8 @@ std::string_view event_name(Event event)
     case Event::after_merge_write: return "after-merge-write";
     case Event::after_result_write: return "after-result-write";
     case Event::after_result_commit: return "after-result-commit";
+    case Event::after_projection_write: return "after-projection-write";
+    case Event::after_projection_commit: return "after-projection-commit";
     }
     throw std::invalid_argument("unknown execution event");
 }

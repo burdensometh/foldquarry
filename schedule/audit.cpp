@@ -1,5 +1,6 @@
 #include "schedule/engine.hpp"
 #include "column/archive.hpp"
+#include "result/projection.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -90,6 +91,29 @@ void verify_result(const fs::path& workspace, const Catalogue& catalogue, Audit&
         throw std::runtime_error("published result does not match catalogue identity");
     }
 }
+
+void verify_generations(const fs::path& workspace, const Catalogue& catalogue, Audit& report)
+{
+    for (const auto& generation : catalogue.generations) {
+        const Projection projection = build_projection(catalogue.plan, generation.aliases);
+        ResultReader reader(workspace / generation.file, projected_result_magic);
+        if (reader.plan().descriptor() != projection.plan.descriptor()) {
+            throw std::runtime_error("projected result layout does not match registration: " +
+                                     generation.file);
+        }
+        std::uint64_t groups = 0;
+        while (reader.next()) {
+            groups = add_count(groups, 1);
+        }
+        if (reader.summary() != generation.frame || groups != generation.frame.records) {
+            throw std::runtime_error("projected result does not match catalogue identity: " +
+                                     generation.file);
+        }
+        report.projections = add_count(report.projections, 1);
+        report.projection_details.push_back(
+            {generation.file, generation.aliases, groups, generation.frame});
+    }
+}
 }
 
 Audit audit(const fs::path& workspace)
@@ -114,7 +138,11 @@ Audit audit(const fs::path& workspace)
     if (catalogue.final) {
         known.insert(std::string(result_name));
     }
+    for (const auto& generation : catalogue.generations) {
+        known.insert(generation.file);
+    }
     verify_result(workspace, catalogue, report);
+    verify_generations(workspace, catalogue, report);
     for (const auto& entry : fs::directory_iterator(workspace)) {
         const auto name = entry.path().filename().string();
         if (!known.contains(name)) {

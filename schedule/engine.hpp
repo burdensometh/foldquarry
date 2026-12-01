@@ -12,7 +12,9 @@ enum class Event {
     after_ingest_commit,
     after_merge_write,
     after_result_write,
-    after_result_commit
+    after_result_commit,
+    after_projection_write,
+    after_projection_commit
 };
 
 struct FaultContext {
@@ -36,6 +38,31 @@ struct Request {
 [[nodiscard]] Catalogue start(const Request& request, FaultHook fault = {});
 [[nodiscard]] Catalogue resume(const fs::path& workspace, FaultHook fault = {});
 
+struct ProjectionReport {
+    std::string file;
+    std::vector<std::string> aliases;
+    FrameSummary frame;
+    bool reused = false;
+    std::uint64_t revision = 0;
+};
+
+// Convert the workspace's published FQFINAL1 result into a registered
+// FQFINAL2 generation projected onto `aliases` in request order. The new
+// artifact is staged and renamed before the manifest revision commits; an
+// aborted conversion leaves the FQFINAL1 result and the previous manifest
+// fully usable. A committed generation becomes visible to fresh catalogue
+// reads (reopening the workspace).
+[[nodiscard]] ProjectionReport convert_projection(const fs::path& workspace,
+                                                   std::vector<std::string> aliases,
+                                                   FaultHook fault = {});
+
+struct ProjectionAudit {
+    std::string file;
+    std::vector<std::string> aliases;
+    std::uint64_t groups = 0;
+    FrameSummary frame;
+};
+
 struct Audit {
     Phase phase;
     std::uint64_t revision = 0;
@@ -45,6 +72,8 @@ struct Audit {
     std::uint64_t registered_rows = 0;
     std::uint64_t registered_bytes = 0;
     std::uint64_t result_groups = 0;
+    std::uint64_t projections = 0;
+    std::vector<ProjectionAudit> projection_details;
     std::vector<std::string> unregistered;
 };
 

@@ -2,6 +2,7 @@
 #include "column/archive.hpp"
 #include "column/text.hpp"
 #include "keys/project.hpp"
+#include "result/projection.hpp"
 #include "schedule/engine.hpp"
 
 #include <algorithm>
@@ -389,6 +390,148 @@ void oracle_suite()
         require(expected.str() == exported(workspace), "independent ordered oracle");
     }
 }
+
+void projection_suite()
+{
+    TempDir temp;
+    const auto data = temp.path / "proj.fqbatch";
+    std::istringstream input("k:text\tv:int\n"
+        "b\t5\na\t10\na\t\\N\nb\t7\n\\N\t0\nc\t\\N\n");
+    static_cast<void>(pack_tsv(input, data, 2));
+    const Schema schema({{"k", Type::text}, {"v", Type::integer}});
+    const std::array group_cols{std::string("k")};
+    const std::array expressions{std::string("n=count"), std::string("present=count:v"),
+        std::string("s=sum:v"), std::string("a=avg:v")};
+    const Plan plan = Plan::bind(schema, group_cols, expressions);
+    const std::string full_tsv = "k\tn\tpresent\ts\ta\n"
+        "\\N\t1\t1\t0\t0/1\n"
+        "a\t2\t1\t10\t10/1\n"
+        "b\t2\t2\t12\t6/1\n"
+        "c\t1\t0\t\\N\t\\N\n";
+
+    const auto workspace = temp.path / "proj-ws";
+    const auto done = start({workspace, data, plan, {250, 3, 2, 3}});
+    require(done.final->records == 4, "projection fixture groups");
+
+    const std::vector<std::string> wanted{"s", "a"};
+    const Projection projection = build_projection(plan, wanted);
+    require(projection.plan.outputs().size() == 2 &&
+        projection.plan.outputs()[0].name == "s" && projection.plan.outputs()[1].name == "a",
+        "projection keeps requested alias order");
+    rejects([&] { static_cast<void>(build_projection(plan, std::vector<std::string>{})); },
+            "at least one");
+    rejects([&] { static_cast<void>(build_projection(plan, std::vector<std::string>{"nope"})); },
+            "unknown aggregate alias");
+    rejects([&] { static_cast<void>(build_projection(plan, std::vector<std::string>{"s", "s"})); },
+            "duplicate projection alias");
+
+    const auto report = convert_projection(workspace, wanted);
+    require(!report.reused && report.aliases == wanted && report.frame.records == 4,
+            "workspace projection report");
+    require(report.file.starts_with("proj-") && report.file.ends_with(".fqfinal2"),
+            "generation artifact name");
+
+    // The new generation is visible only through a fresh catalogue read (reopen).
+    const auto reopened = read_catalogue(workspace);
+    require(reopened.generations.size() == 1, "generation registered in manifest");
+    require(reopened.generations.front().aliases == wanted, "registered alias order");
+    const std::vector<std::string> same_order{"s", "a"};
+    const std::vector<std::string> swapped{"a", "s"};
+    const std::vector<std::string> subset{"s"};
+    require(reopened.find_generation(same_order) != nullptr, "exact ordered lookup");
+    require(reopened.find_generation(swapped) == nullptr, "reordered list is another generation");
+    require(reopened.find_generation(subset) == nullptr, "subset is another generation");
+
+    const auto artifact = workspace / report.file;
+    require(result_file_magic(artifact) == projected_result_magic, "FQFINAL2 magic");
+    ResultReader projected(artifact, projected_result_magic);
+    require(projected.plan().descriptor() == projection.plan.descriptor(),
+            "projected descriptor roundtrip");
+    std::uint64_t projected_rows = 0;
+    while (const auto row = projected.next()) {
+        require(row->values.size() == 2, "projected record carries only selected values");
+        ++projected_rows;
+    }
+    require(projected_rows == 4 && projected.summary() == report.frame, "projected frame summary");
+    rejects([&] {
+        ResultReader old_magic(artifact);
+        static_cast<void>(old_magic.next());
+    }, "unexpected v1 magic");
+
+    std::ostringstream matched;
+    const auto matched_stats = export_workspace_columns(workspace, matched, same_order);
+    require(matched_stats.format == projected_result_magic, "registered generation fast path");
+    require(matched.str() == "k\ts\ta\n"
+        "\\N\t0\t0/1\n"
+        "a\t10\t10/1\n"
+        "b\t12\t6/1\n"
+        "c\t\\N\t\\N\n", "projected TSV keeps NULL and fraction semantics");
+
+    std::ostringstream reordered;
+    const auto reordered_stats = export_workspace_columns(workspace, reordered, swapped);
+    require(reordered_stats.format == result_magic, "unregistered order projects FQFINAL1 stream");
+    require(reordered.str() == "k\ta\ts\n"
+        "\\N\t0/1\t0\n"
+        "a\t10/1\t10\n"
+        "b\t6/1\t12\n"
+        "c\t\\N\t\\N\n", "requested output order");
+
+    const auto again = convert_projection(workspace, same_order);
+    require(again.reused && again.file == report.file && again.revision == report.revision,
+            "identical projection reuses the committed generation");
+
+    const auto direct = temp.path / "direct.fqfinal2";
+    const std::vector<std::string> direct_cols{"a", "n", "present"};
+    const auto conversion = convert_result_file(workspace / result_name, direct, direct_cols);
+    require(conversion.scanned == 4 && conversion.emitted == 4 && conversion.frame.records == 4,
+            "direct file conversion");
+    std::ostringstream direct_out;
+    const ResultRange no_range;
+    const auto direct_stats =
+        export_result_columns(direct, direct_out, no_range, direct_cols, projected_result_magic);
+    require(direct_stats.format == projected_result_magic, "direct FQFINAL2 export");
+    require(direct_out.str() == "k\ta\tn\tpresent\n"
+        "\\N\t0/1\t1\t1\n"
+        "a\t10/1\t2\t1\n"
+        "b\t6/1\t2\t2\n"
+        "c\t\\N\t1\t0\n", "direct conversion column order");
+    rejects([&] {
+        static_cast<void>(convert_result_file(data, temp.path / "bad.fqfinal2", direct_cols));
+    }, "unexpected v1 magic");
+
+    // A conversion aborted after the artifact write but before the manifest
+    // commit leaves the old FQFINAL1 result and catalogue fully usable.
+    const auto fault_workspace = temp.path / "proj-fault";
+    static_cast<void>(start({fault_workspace, data, plan, {250, 3, 2, 3}}));
+    const auto before = read_catalogue(fault_workspace);
+    require(before.final.has_value() && before.generations.empty(), "fault workspace seeded");
+    rejects([&] {
+        static_cast<void>(convert_projection(fault_workspace, same_order,
+            [](const FaultContext& context) {
+                if (context.event == Event::after_projection_write && context.occurrence == 1) {
+                    throw std::runtime_error("cancelled projection");
+                }
+            }));
+    }, "cancelled projection");
+    const auto after = read_catalogue(fault_workspace);
+    require(after.generations.empty() && after.final == before.final &&
+        after.revision == before.revision, "aborted conversion commits nothing");
+    std::ostringstream full_after_abort;
+    static_cast<void>(export_workspace(fault_workspace, full_after_abort));
+    require(full_after_abort.str() == full_tsv, "old result complete after aborted conversion");
+    const auto evidence = audit(fault_workspace);
+    require(evidence.projections == 0, "audit sees no registered projection");
+    bool listed_unregistered_projection = false;
+    for (const auto& name : evidence.unregistered) {
+        if (name.starts_with("proj-")) {
+            listed_unregistered_projection = true;
+        }
+    }
+    require(listed_unregistered_projection, "aborted artifact is listed as unregistered");
+
+    // The committed workspace still passes full verification and reconciliation.
+    require(audit(workspace).projections == 1, "committed generation verifies");
+}
 }
 
 int main(int argc, char** argv)
@@ -396,7 +539,8 @@ int main(int argc, char** argv)
     try {
         const std::map<std::string_view, void (*)()> suites{
             {"column", column_suite}, {"keys", keys_suite}, {"aggregate", aggregate_suite},
-            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite}};
+            {"spill", spill_suite}, {"lifecycle", lifecycle_suite}, {"oracle", oracle_suite},
+            {"projection", projection_suite}};
         if (argc != 2 || !suites.contains(argv[1])) {
             throw std::invalid_argument("select a test suite");
         }
