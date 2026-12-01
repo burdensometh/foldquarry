@@ -117,6 +117,11 @@ std::string_view Decoder::text(std::size_t limit)
     return raw(size);
 }
 
+std::size_t Decoder::remaining() const noexcept
+{
+    return remaining_.size();
+}
+
 void Decoder::end() const
 {
     if (!remaining_.empty()) {

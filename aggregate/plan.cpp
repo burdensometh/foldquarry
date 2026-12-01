@@ -14,7 +14,42 @@ bool needs_integer(Operation op)
     return op == Operation::sum || op == Operation::average;
 }
 
-Expression parse_expression(const Schema& schema, std::string_view spec)
+bool is_decimal_ordinal(std::string_view token) noexcept
+{
+    return !token.empty() &&
+        std::ranges::all_of(token, [](char character) {
+            return character >= '0' && character <= '9';
+        });
+}
+
+// Resolves a field reference that may be a display name or a decimal stable
+// column number. A single trailing (or leading) '?' marks the column optional.
+std::size_t resolve_field_reference(const Schema& schema, std::string_view reference,
+                                    bool& optional)
+{
+    optional = false;
+    if (!reference.empty() && reference.back() == '?') {
+        optional = true;
+        reference.remove_suffix(1);
+    } else if (!reference.empty() && reference.front() == '?') {
+        optional = true;
+        reference.remove_prefix(1);
+    }
+    if (reference.empty()) {
+        throw std::invalid_argument("aggregate field reference is empty");
+    }
+    if (is_decimal_ordinal(reference)) {
+        const auto ordinal = checked_size(parse_unsigned(reference));
+        if (ordinal >= schema.size()) {
+            throw std::invalid_argument("stable column number out of range: " +
+                std::string(reference));
+        }
+        return ordinal;
+    }
+    return schema.find(reference);
+}
+
+Expression parse_expression(const Schema& schema, std::string_view spec, bool stable)
 {
     const auto equals = spec.find('=');
     if (equals == std::string_view::npos) {
@@ -23,22 +58,32 @@ Expression parse_expression(const Schema& schema, std::string_view spec)
     const auto alias = std::string(spec.substr(0, equals));
     spec.remove_prefix(equals + 1);
     if (spec == "count") {
-        return {alias, Operation::count_all, std::nullopt};
+        return {alias, Operation::count_all, std::nullopt, false};
     }
     const auto colon = spec.find(':');
     if (colon == std::string_view::npos) {
         throw std::invalid_argument("aggregate operation requires an input column");
     }
     const auto op = spec.substr(0, colon);
-    const auto field = schema.find(spec.substr(colon + 1));
+    const auto reference = spec.substr(colon + 1);
+    bool optional = false;
+    std::size_t field;
+    if (stable) {
+        field = resolve_field_reference(schema, reference, optional);
+    } else {
+        if (reference.find('?') != std::string_view::npos) {
+            throw std::invalid_argument("optional column marker requires stable column binding");
+        }
+        field = schema.find(reference);
+    }
     if (op == "count") {
-        return {alias, Operation::count, field};
+        return {alias, Operation::count, field, optional};
     }
     if (op == "sum") {
-        return {alias, Operation::sum, field};
+        return {alias, Operation::sum, field, optional};
     }
     if (op == "avg") {
-        return {alias, Operation::average, field};
+        return {alias, Operation::average, field, optional};
     }
     throw std::invalid_argument("unknown aggregate operation: " + std::string(op));
 }
@@ -56,6 +101,7 @@ std::string describe(const Schema& schema, const KeyLayout& keys, std::span<cons
         out.text(expression.name);
         out.u8(static_cast<std::uint8_t>(expression.operation));
         out.u32(expression.field ? static_cast<std::uint32_t>(*expression.field) : no_field);
+        out.u8(static_cast<std::uint8_t>(expression.optional ? 1 : 0));
     }
     return out.bytes();
 }
@@ -111,6 +157,10 @@ Plan::Plan(Schema schema, std::vector<std::size_t> groups, std::vector<Expressio
         } else {
             found->sums |= sums;
         }
+        if (expression.optional &&
+            std::ranges::find(optional_fields_, field) == optional_fields_.end()) {
+            optional_fields_.push_back(field);
+        }
         outputs_.push_back({expression.name, expression.operation, slot});
     }
     descriptor_ = describe(schema_, keys_, expressions_);
@@ -126,7 +176,28 @@ Plan Plan::bind(Schema schema, std::span<const std::string> groups, std::span<co
     std::vector<Expression> bound;
     bound.reserve(expressions.size());
     for (const auto& expression : expressions) {
-        bound.push_back(parse_expression(schema, expression));
+        bound.push_back(parse_expression(schema, expression, false));
+    }
+    return Plan(std::move(schema), std::move(columns), std::move(bound));
+}
+
+Plan Plan::bind_stable(Schema schema, std::span<const std::string> groups,
+                       std::span<const std::string> expressions)
+{
+    std::vector<std::size_t> columns;
+    columns.reserve(groups.size());
+    for (const auto& token : groups) {
+        bool optional = false;
+        const auto ordinal = resolve_field_reference(schema, token, optional);
+        if (optional) {
+            throw std::invalid_argument("group columns cannot be declared optional: " + token);
+        }
+        columns.push_back(ordinal);
+    }
+    std::vector<Expression> bound;
+    bound.reserve(expressions.size());
+    for (const auto& expression : expressions) {
+        bound.push_back(parse_expression(schema, expression, true));
     }
     return Plan(std::move(schema), std::move(columns), std::move(bound));
 }
@@ -154,11 +225,15 @@ Plan Plan::decode(std::string_view bytes)
         const auto name = in.text(64);
         const auto operation = static_cast<Operation>(in.u8());
         const auto field = in.u32();
+        const auto optional_flag = in.u8();
+        if (optional_flag > 1) {
+            throw std::runtime_error("malformed plan optional flag");
+        }
         std::optional<std::size_t> binding;
         if (field != no_field) {
             binding = field;
         }
-        expressions.push_back({std::string(name), operation, binding});
+        expressions.push_back({std::string(name), operation, binding, optional_flag != 0});
     }
     in.end();
     return Plan(std::move(schema), std::move(columns), std::move(expressions));
@@ -187,6 +262,16 @@ const std::vector<MeasureLayout>& Plan::measures() const noexcept
 const std::vector<Expression>& Plan::expressions() const noexcept
 {
     return expressions_;
+}
+
+const std::vector<std::size_t>& Plan::optional_fields() const noexcept
+{
+    return optional_fields_;
+}
+
+bool Plan::is_optional_field(std::size_t field) const noexcept
+{
+    return std::ranges::find(optional_fields_, field) != optional_fields_.end();
 }
 
 const std::string& Plan::descriptor() const noexcept

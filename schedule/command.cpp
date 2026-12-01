@@ -94,24 +94,35 @@ public:
     }
 };
 
-std::vector<std::string> split_groups(std::string_view spec)
+std::vector<std::string> split_csv_tokens(std::string_view spec)
 {
-    std::vector<std::string> groups;
-    if (spec == "-") {
-        return groups;
-    }
+    std::vector<std::string> tokens;
     for (;;) {
         const auto comma = spec.find(',');
-        const auto name = spec.substr(0, comma);
-        if (!valid_name(name)) {
-            throw std::invalid_argument("invalid group field: " + std::string(name));
+        const auto token = spec.substr(0, comma);
+        if (token.empty()) {
+            throw std::invalid_argument("empty comma-separated field token");
         }
-        groups.emplace_back(name);
+        tokens.emplace_back(token);
         if (comma == std::string_view::npos) {
-            return groups;
+            return tokens;
         }
         spec.remove_prefix(comma + 1);
     }
+}
+
+std::vector<std::string> split_groups(std::string_view spec)
+{
+    if (spec == "-") {
+        return {};
+    }
+    auto groups = split_csv_tokens(spec);
+    for (const auto& name : groups) {
+        if (!valid_name(name)) {
+            throw std::invalid_argument("invalid group field: " + name);
+        }
+    }
+    return groups;
 }
 
 void print_frame(const FrameSummary& stats, std::ostream& out)
@@ -185,10 +196,18 @@ void run(Arguments args, std::ostream& output, std::ostream& errors)
                              "--fan-in", "--vector-rows", "--fault"}, {"--agg"});
     const auto input = fs::path(opts.require("--input"));
     const auto workspace = fs::path(opts.require("--work"));
-    const auto groups = split_groups(opts.require("--group"));
+    const auto group_spec = opts.require("--group");
     const auto expressions = opts.all("--agg");
-    const BatchReader reader(input);
-    auto plan = Plan::bind(reader.schema(), groups, expressions);
+    const auto kind = detect_batch_kind(input);
+    const auto schema = read_batch_schema(input);
+    // Native FQBATCH1 archives keep name-based binding against their single
+    // typed schema. FQBATCH2 mixed segments bind by stable column number, with
+    // numeric group/field tokens and a trailing '?' for optional measures.
+    Plan plan = kind == BatchKind::fqb2
+        ? Plan::bind_stable(schema, group_spec == "-" ? std::vector<std::string>{}
+                                                       : split_csv_tokens(group_spec),
+                            expressions)
+        : Plan::bind(schema, split_groups(group_spec), expressions);
     Settings settings;
     settings.budget = opts.number("--budget", settings.budget);
     settings.partitions = opts.number32("--partitions", settings.partitions);
@@ -196,6 +215,52 @@ void run(Arguments args, std::ostream& output, std::ostream& errors)
     settings.vector_rows = opts.number32("--vector-rows", settings.vector_rows);
     const auto catalogue = start({workspace, input, std::move(plan), settings}, parse_fault(opts, errors));
     print_status(catalogue, output);
+}
+
+void pack_mixed(Arguments args, std::ostream& output)
+{
+    const Options opts(args, {"--output", "--logical", "--batch-rows"},
+                       {"--segment", "--optional"});
+    const auto dest = fs::path(opts.require("--output"));
+    MixedPackSpec spec;
+    spec.logical_header = std::string(opts.require("--logical"));
+    spec.batch_rows = checked_size(opts.number("--batch-rows", spec.batch_rows));
+    for (const auto& value : opts.all("--optional")) {
+        for (const auto& token : split_csv_tokens(value)) {
+            if (token.empty() ||
+                !std::ranges::all_of(token, [](char c) { return c >= '0' && c <= '9'; })) {
+                throw std::invalid_argument("optional stable column must be a number: " + token);
+            }
+            spec.optional_ordinals.push_back(parse_unsigned(token));
+        }
+    }
+    std::ranges::sort(spec.optional_ordinals);
+    spec.optional_ordinals.erase(std::ranges::unique(spec.optional_ordinals).begin(),
+                                 spec.optional_ordinals.end());
+    for (const auto& segment : opts.all("--segment")) {
+        const auto colon = segment.find_last_of(':');
+        if (colon == std::string::npos || colon + 1 == segment.size()) {
+            throw std::invalid_argument("segment spec must be TSV_PATH:ordinal,ordinal,...: " +
+                segment);
+        }
+        const auto path = segment.substr(0, colon);
+        const auto mapping_text = segment.substr(colon + 1);
+        MixedTsvSource source;
+        source.path = path;
+        for (const auto& token : split_csv_tokens(mapping_text)) {
+            if (!std::ranges::all_of(token, [](char c) { return c >= '0' && c <= '9'; })) {
+                throw std::invalid_argument("segment ordinal map must contain numbers: " + token);
+            }
+            source.mapping.push_back(static_cast<std::uint32_t>(parse_unsigned(token)));
+        }
+        spec.sources.push_back(std::move(source));
+    }
+    if (spec.sources.empty()) {
+        throw std::invalid_argument("pack-mixed requires at least one --segment");
+    }
+    const auto result = pack_mixed_tsv(spec, dest);
+    print_frame(result.frame, output);
+    output << " segments=" << result.batches << " rows=" << result.rows << " kind=FQBATCH2\n";
 }
 
 void resume_command(Arguments args, std::ostream& output, std::ostream& errors)
@@ -267,6 +332,9 @@ void print_help(std::ostream& out)
 {
     out << "FoldQuarry 1.0.0 — vectorized hash aggregation and external reduction\n\n"
         "  fq pack --input FILE|- --output FILE [--batch-rows N]\n"
+        "  fq pack-mixed --output FILE --logical name:type[,name:type...]\n"
+        "         [--optional ORDINAL,...] [--batch-rows N]\n"
+        "         --segment TSV_PATH:ORDINAL,... [--segment ...]\n"
         "  fq unpack --input FILE\n"
         "  fq run --input FILE --work DIR --group FIELD[,FIELD]|- --agg ALIAS=OP[:FIELD] ...\n"
         "         [--budget BYTES] [--partitions N] [--fan-in N] [--vector-rows N]\n"
@@ -277,7 +345,9 @@ void print_help(std::ostream& out)
         "  fq read-run --input FILE\n"
         "  fq export (--work DIR|--input FILE) [--from-cell TOKEN ...] [--limit N]\n\n"
         "Operations: count (all rows), count:FIELD, sum:FIELD, avg:FIELD.\n"
-        "run/resume accept --fault EVENT:N:error|exit for local deterministic checks.\n";
+        "FQBATCH2 mixed archives bind columns by stable zero-based ordinal: --group 0,1\n"
+        "and --agg total=sum:2 (a trailing ? marks an optional measure, e.g. sum:2?).\n"
+        "FQBATCH1 archives keep name-based binding. run/resume accept --fault EVENT:N:error|exit.\n";
 }
 
 void reconcile_command(Arguments args, std::ostream& output)
@@ -305,6 +375,8 @@ int command(Arguments argv, std::ostream& output, std::ostream& errors)
         const auto args = argv.subspan(1);
         if (action == "pack") {
             pack(args, output);
+        } else if (action == "pack-mixed" || action == "pack2" || action == "pack-evolved") {
+            pack_mixed(args, output);
         } else if (action == "unpack") {
             unpack(args, output, errors);
         } else if (action == "run") {

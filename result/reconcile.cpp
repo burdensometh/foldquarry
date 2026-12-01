@@ -188,17 +188,17 @@ Reference read_reference(const fs::path& path, const Catalogue& catalogue,
         catalogue.metrics.input_rows * sizeof(RefRow) > limits.projected_bytes) {
         throw std::length_error("reconciliation exceeds declared row or projection limit");
     }
-    BatchReader reader(path);
-    if (reader.fingerprint() != catalogue.input) {
+    auto reader = open_batch_stream(path, &catalogue.plan);
+    if (reader->fingerprint() != catalogue.input) {
         throw std::runtime_error("sealed input changed before reconciliation");
     }
-    if (reader.schema() != catalogue.plan.schema()) {
+    if (reader->schema() != catalogue.plan.schema()) {
         throw std::runtime_error("reference input schema does not match published plan");
     }
     Reference result;
     result.rows.reserve(checked_size(catalogue.metrics.input_rows));
     result.projected = result.rows.capacity() * sizeof(RefRow);
-    while (const auto batch = reader.next()) {
+    while (const auto batch = reader->next()) {
         result.batches = add_count(result.batches, 1);
         if (batch->size() > catalogue.metrics.input_rows - result.rows.size()) {
             throw std::runtime_error("sealed input exceeds registered row count");

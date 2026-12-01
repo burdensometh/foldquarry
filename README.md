@@ -27,6 +27,25 @@ Choose unused demo and benchmark directories. Release and sanitizer builds are i
 ./build/fq reconcile --work /tmp/query
 ```
 
+### Schema-evolved mixed segments (FQBATCH2)
+
+When one job consumes batch segments whose fields evolved — columns moved in physical order or were renamed — pack them as a `FQBATCH2` archive and bind group and measure columns by their stable zero-based column number. The archive header declares the stable logical layout (field index is the stable number); each segment record carries its own physical schema plus a `physical column -> stable ordinal` map.
+
+```sh
+# Logical layout: 0=k:text (group), 1=bucket:int (group), 2=amount:int (measure, optional)
+./build/fq pack-mixed --output /tmp/evolved.fqbatch2 \
+  --logical k:text,bucket:int,amount:int --optional 2 \
+  --segment seg-v1.tsv:0,1,2 \
+  --segment seg-v2-reordered.tsv:1,0,2 \
+  --segment seg-v3-no-amount.tsv:0,1
+./build/fq run --input /tmp/evolved.fqbatch2 --work /tmp/query-evolved \
+  --group 0,1 \
+  --agg rows=count --agg valid=count:2 --agg total=sum:2 --agg mean=avg:2 \
+  --budget 512 --partitions 5 --fan-in 3
+```
+
+A measure reference may carry a trailing `?` (for example `--agg total=sum:2?`) to declare that stable column optional in the query binding; the declaration is persisted in the workspace plan and survives `resume`. A segment missing an optional measure contributes all-NULL values (COUNT ignores it; SUM/AVG ignore it). A missing group column, a duplicated stable ordinal within a segment, or a type mismatch between a segment column and its stable logical column rejects that segment before any of its rows contributes. Reopening an interrupted mixed workspace applies the same logical projection and checkpoint rules as an ordinary FQBATCH1 batch padded to the logical columns; `verify` and `reconcile` understand the sealed FQBATCH2 snapshot. The native `pack`/`run` FQBATCH1 path is unchanged and still binds by field name. The library entry points are `fq::MixedBatchWriter`/`fq::MixedBatchReader` (and the `fq::BatchStream` factory `fq::open_batch_stream`); `fq::Plan::bind_stable` parses ordinal bindings.
+
 TSV starts with tab-separated name:int or name:text declarations. An unescaped \N represents NULL. Text has escapes for backslash, tab, newline, carriage return and NUL. Empty text and NULL are distinct. The group flag uses comma-separated field names or - for global aggregation. Output follows canonical ascending key order with NULL first, signed numeric order and unsigned byte order for text. SUM and AVG ignore NULL. Their output is NULL if the group has no non-NULL numeric inputs. AVG is a reduced fraction, including the denominator /1 when integral. An empty grouped relation has no groups. An empty global aggregate has one row.
 
 The direct library entry points are fq::start, fq::resume and fq::audit in schedule/engine.hpp. fq::BatchReader/Writer, fq::RunReader/Writer and fq::ResultReader/Writer provide the native v1 file entry points. Run readers verify the plan, ordering, domain and integrity. fq::reconcile uses a bounded independent scalar sort and aggregation over the sealed input, then compares typed values group by group against the published result.

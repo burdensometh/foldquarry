@@ -80,7 +80,7 @@ bool inspect_uninitialized(const fs::path& workspace)
     return has_snapshot;
 }
 
-FileIdentity stage_input(const Request& request, const BatchReader& input)
+FileIdentity stage_input(const Request& request)
 {
     const auto target = request.workspace / input_name;
     if (!inspect_uninitialized(request.workspace)) {
@@ -89,7 +89,7 @@ FileIdentity stage_input(const Request& request, const BatchReader& input)
     // An interrupted first publication may have left a durable snapshot without a manifest.
     // Only the same input can adopt it.
     const auto existing = file_identity(target);
-    if (input.fingerprint() != existing) {
+    if (file_identity(request.input) != existing) {
         throw std::invalid_argument("unregistered input snapshot differs from the requested source");
     }
     return existing;
@@ -97,8 +97,8 @@ FileIdentity stage_input(const Request& request, const BatchReader& input)
 
 void validate_staged_input(const Request& request)
 {
-    const BatchReader copy(request.workspace / input_name);
-    if (copy.schema() != request.plan.schema()) {
+    const auto schema = read_batch_schema(request.workspace / input_name);
+    if (schema != request.plan.schema()) {
         throw std::runtime_error("staged input schema differs from requested plan");
     }
 }
@@ -149,13 +149,13 @@ Event parse_event(std::string_view name)
 Catalogue start(const Request& request, FaultHook hook)
 {
     request.settings.validate();
-    BatchReader source(request.input);
-    if (source.schema() != request.plan.schema()) {
+    const auto source_schema = read_batch_schema(request.input);
+    if (source_schema != request.plan.schema()) {
         throw std::invalid_argument("input schema differs from plan");
     }
     init_directory(request.workspace);
     WorkspaceLock lock(request.workspace);
-    const auto input = stage_input(request, source);
+    const auto input = stage_input(request);
     validate_staged_input(request);
     if (hook) {
         hook({Event::after_input_snapshot, 1, input_name});

@@ -65,11 +65,11 @@ void ingest(Execution& execution)
 {
     auto& cat = execution.catalogue;
     const auto source = execution.workspace / input_name;
-    BatchReader reader(source);
-    if (reader.fingerprint() != cat.input) {
+    auto reader = open_batch_stream(source, &cat.plan);
+    if (reader->fingerprint() != cat.input) {
         throw std::runtime_error("workspace input identity changed");
     }
-    if (reader.schema() != cat.plan.schema()) {
+    if (reader->schema() != cat.plan.schema()) {
         throw std::runtime_error("workspace input schema changed");
     }
 
@@ -80,7 +80,7 @@ void ingest(Execution& execution)
     std::size_t skip = 0;
     if (cat.ingest_point) {
         skip = cat.ingest_point->rows_in_batch;
-        reader.seek_verified(cat.ingest_point->frame);
+        reader->seek_verified(cat.ingest_point->frame);
     }
 
     const auto flush_table = [&](IngestPoint point) {
@@ -89,8 +89,8 @@ void ingest(Execution& execution)
         flush(execution, rows, point);
     };
 
-    auto frame = reader.cursor();
-    while (const auto batch = reader.next()) {
+    auto frame = reader->cursor();
+    while (const auto batch = reader->next()) {
         if (skip != 0 && skip >= batch->size()) {
             throw std::runtime_error("checkpoint skip lies outside input batch");
         }
@@ -114,7 +114,7 @@ void ingest(Execution& execution)
             }
             offset += vector.keys.size();
         }
-        frame = reader.cursor();
+        frame = reader->cursor();
         skip = 0;
     }
 

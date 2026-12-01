@@ -46,17 +46,17 @@ private:
 void verify_inputs(const fs::path& workspace, const Catalogue& catalogue, Audit& report)
 {
     const auto path = workspace / input_name;
-    BatchReader input(path);
-    if (input.fingerprint() != catalogue.input) {
+    auto input = open_batch_stream(path, &catalogue.plan);
+    if (input->fingerprint() != catalogue.input) {
         throw std::runtime_error("workspace input file identity does not match catalogue");
     }
-    if (input.schema() != catalogue.plan.schema()) {
+    if (input->schema() != catalogue.plan.schema()) {
         throw std::runtime_error("sealed batch layout does not match catalogue plan");
     }
     FrontierCheck frontier(catalogue.ingest_point);
     for (;;) {
-        const auto frame = input.cursor();
-        const auto batch = input.next();
+        const auto frame = input->cursor();
+        const auto batch = input->next();
         frontier.at_frame(frame, report.input_rows, batch);
         if (!batch) {
             break;
